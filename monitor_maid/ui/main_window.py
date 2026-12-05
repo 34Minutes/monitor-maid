@@ -500,6 +500,50 @@ class MainWindow(QMainWindow):
         for lane in self.composer.lanes:
             lane.binding = LaneBinding()
             lane.show_handle("")
+        if owner:
+            self._restore_lanes(owner)
+
+    def _restore_lanes(self, sid: str) -> None:
+        """Put the agents this session used back into the boxes, oldest first.
+
+        An agent counts as used when it has turns or a CLI session to resume.
+        A new session has none, so the model a person just chose in a box
+        stays as it is. Boxes are added up to the limit; agents past it stay
+        stored, and hand-offs to them still work.
+        """
+        session = self.db.get_session(sid)
+        if session is None:
+            return
+        spoken = {turn.agent for turn in self.db.list_turns(sid) if turn.agent}
+        agents = [
+            agent
+            for agent in self.db.list_agents(sid)
+            if agent.handle in spoken or agent.external_id or agent.pending_id
+        ]
+        if not agents:
+            return
+        if not self._registry:
+            self._registry = self._registered_models(session.ollama_model or None)
+            self.composer.set_models(self._registry)
+        for index, agent in enumerate(agents):
+            if index >= len(self.composer.lanes) and self.composer.add_lane() is None:
+                break
+            lane = self.composer.lanes[index]
+            model_name = agent.model
+            if agent.backend == "ollama" and not model_name:
+                model_name = session.ollama_model or Settings.load(self.db).ollama_model
+            key = f"{agent.backend}:{model_name}"
+            lane.binding = LaneBinding(
+                started=True,
+                bound=bool(agent.external_id),
+                session_id=agent.external_id,
+                pending_session_id="" if agent.external_id else agent.pending_id,
+                always_approve=agent.always_approve,
+                model_key=key,
+                handle=agent.handle,
+            )
+            self.composer.show_model(index, key)
+            lane.show_handle(agent.handle)
 
     def _reload_transcript(self) -> None:
         session = self.orchestrator.current()

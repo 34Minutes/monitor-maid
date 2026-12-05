@@ -261,3 +261,46 @@ def test_claude_command_request_runs_and_the_result_goes_back(tmp_path, qapp, mo
     assert window.orchestrator.current().route_used == 1
     _close(window, db, qapp)
     db.close()
+
+
+def test_reopening_a_session_puts_its_agents_back_in_the_boxes(tmp_path, qapp, monkeypatch):
+    db, window = _open(tmp_path, qapp, monkeypatch)
+    orch = window.orchestrator
+    first = orch.current()
+    orch.ensure_agent("local", "ollama", "llama3.2")
+    orch.ensure_agent("claude", "claude", "haiku", external_id="claude-abc")
+    db.add_turn(first.id, actor="user", kind="message", content="hi local", agent="local")
+    db.add_turn(first.id, actor="claude", kind="message", content="hi", agent="claude")
+    # @grok was set up by _open but never used, so it does not take a box.
+
+    orch.new_session(cwd=str(tmp_path))
+    qapp.processEvents()
+    # A new session has no used agents, so the boxes are left alone.
+    assert all(not lane.binding.handle for lane in window.composer.lanes)
+
+    orch.select_session(first.id)
+    qapp.processEvents()
+    lanes = window.composer.lanes
+    assert len(lanes) >= 2
+    assert (lanes[0].binding.handle, lanes[0].model_key()) == ("local", "ollama:llama3.2")
+    assert lanes[0].handle_label.text() == "@local"
+    claude = lanes[1].binding
+    assert (claude.handle, claude.model_key, claude.session_id, claude.bound) == (
+        "claude", "claude:haiku", "claude-abc", True
+    )
+    assert lanes[1].model_key() == "claude:haiku"
+
+    # The next message from the second box resumes the same Claude session.
+    specs = []
+
+    def fake_claude(spec, on_update=None):
+        specs.append(spec)
+        return RunResult(0, "claude-abc", "back", "back", "")
+
+    monkeypatch.setattr("monitor_maid.orchestrator.run_claude_prompt", fake_claude)
+    lanes[1].edit.setPlainText("continue")
+    window.composer._send_lane(lanes[1])
+    _wait_idle(window, qapp)
+    assert specs and specs[0].resume_id == "claude-abc"
+    assert [a.handle for a in db.list_agents(first.id)].count("claude") == 1
+    _close(window, db, qapp)

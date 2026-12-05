@@ -164,3 +164,30 @@ def test_migrates_a_two_model_database(tmp_path):
     assert settings.default_route_mode == "manual"
     assert settings.default_route_limit == 6
     db.close()
+
+
+def test_backfill_fills_model_and_cli_session_once(tmp_path):
+    db = Database(tmp_path / "maid.db")
+    db.migrate()
+    session = _session(db)
+    db.save_agent(Agent(session_id=session.id, handle="claude", backend="claude"))
+    db.save_agent(Agent(session_id=session.id, handle="grok", backend="grok"))
+    db.add_turn(session.id, actor="user", kind="message", content="hi",
+                metadata={"channel": "claude", "model": "opus"}, agent="claude")
+    db.add_turn(session.id, actor="system", kind="message",
+                content="Claude · opus session: 11111111-aaaa", agent="local")
+    db.add_turn(session.id, actor="system", kind="message",
+                content="Claude session: 22222222-bbbb", agent="local")
+    db.add_turn(session.id, actor="system", kind="message",
+                content="Grok Build session: 33333333-cccc", agent="local")
+    db.set_setting("agents_backfilled", "0")
+    db.migrate()
+    claude = db.get_agent(session.id, "claude")
+    assert (claude.model, claude.external_id) == ("opus", "22222222-bbbb")
+    assert db.get_agent(session.id, "grok").external_id == "33333333-cccc"
+    # Ended later: the next start does not bring the old session back.
+    claude.external_id = ""
+    db.save_agent(claude)
+    db.migrate()
+    assert db.get_agent(session.id, "claude").external_id == ""
+    db.close()

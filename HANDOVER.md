@@ -26,7 +26,7 @@ Branch `agent-refactor`, not pushed, not merged to `main`.
 - `2e85679`: the agent refactor described below.
 - Uncommitted on 2026-12-05: real-model fixes, whole-session summaries, and the MCP server.
 
-117 tests pass.
+119 tests pass.
 
 **Tested against real models on 2026-12-05** (Claude `haiku`, Ollama `hermes-4-14b`), driven
 headlessly against a throwaway database. Both paths work end to end:
@@ -119,13 +119,26 @@ itself, but it filled 1,991 of 2,048 tokens before the reply. A single message l
 context is refused with HTTP 400 ("exceeds the available context size"); trimmed, it is answered.
 The tests stub `OllamaClient._show` in `tests/conftest.py`, so no test asks a real Ollama.
 
+## Reopening a session
+
+When the window switches to another session, `MainWindow._restore_lanes` puts the agents that
+session used (any turns, or a CLI session to resume) back into the boxes, oldest first, adding
+boxes up to `MAX_LANES` (3). Each box gets its handle, model, and the CLI session to resume. A new
+session has no used agents, so the model just chosen in a box is left alone.
+`Composer.set_models` prefers a box's bound model, so a later model list does not move it.
+`list_agents` orders ties in `created_at` (stored to the second) by rowid, not by handle.
+
+Agents made by the earlier migration had no model or CLI session id. `Database._backfill_agents`
+fills them once (setting `agents_backfilled`) from each user turn's `model` metadata and from the
+"Claude · opus session: <id>" notes written when a model session ended. On a copy of the real
+database both sessions came back with `opus` and their Claude and Grok sessions.
+
 ## Known gaps
 
 - Grok has `grok mcp add`, but it writes to `~/.grok/config.toml` and has no per-run flag. Grok
   still uses fences.
 - No setting in the UI for the MCP tools; only the environment variable.
 - A tool call longer than a few minutes (slow approvals) has not been tried against real Claude.
-- Reopening a session does not put its agents back into the input boxes.
 - "Create prompt with Grok" and command review still use `grok-build.json` (`_grok_config_spec`).
 - `ui/main_window.py` is still about 1,900 lines.
 

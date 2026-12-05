@@ -309,7 +309,21 @@ class Composer(QFrame):
     def set_models(self, models: list[RegisteredModel]) -> None:
         self._models = list(models)
         for lane in self.lanes:
-            self._fill_lane(lane, prefer_key=lane.model_key())
+            # A box bound to a model keeps it, even if an earlier list lacked it.
+            self._fill_lane(lane, prefer_key=lane.binding.model_key or lane.model_key())
+
+    def show_model(self, index: int, key: str) -> None:
+        """Show key in a box's model menu without reporting a change of model."""
+        if not 0 <= index < len(self.lanes):
+            return
+        lane = self.lanes[index]
+        found = self._preferred_index(lane.model, key)
+        lane.model.blockSignals(True)
+        if found >= 0:
+            lane.model.setCurrentIndex(found)
+        lane.model.blockSignals(False)
+        lane._rebuild_menu(lane.model_key())
+        lane._apply_placeholder()
 
     def session_name(self) -> str:
         """Name typed in the boxes. The same text is on every box."""

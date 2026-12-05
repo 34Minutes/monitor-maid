@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import sqlite3
 import uuid
@@ -145,6 +146,14 @@ def _new_id() -> str:
     return str(uuid.uuid4())
 
 
+# "Claude · opus session: <id>", "Grok Build session: <id>", or
+# "Claude session (@claude2): <id>" as written when a model session ends.
+_SESSION_NOTE = re.compile(
+    r"^(Claude[^:\n]*?|Grok Build|Grok[^:\n]*?) session(?: \(@([a-z][a-z0-9_-]*)\))?: "
+    r"([0-9a-fA-F-]{8,})$"
+)
+
+
 class Database:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -169,6 +178,7 @@ class Database:
         self._ensure_turn_agents()
         self._ensure_session_agents()
         self._finish_prompt_migration()
+        self._backfill_agents()
         self.set_setting("schema_version", "2")
         self._conn.commit()
 
@@ -240,6 +250,80 @@ class Database:
                     "VALUES (?, ?, ?, ?)",
                     (row["session_id"], backend, backend, utc_now()),
                 )
+
+    def _backfill_agents(self) -> None:
+        """Fill in the model and CLI session of agents made from older sessions.
+
+        The migration that made agents did not know which Claude or Grok model
+        a session used, or which CLI session to resume. The turns do: each
+        message records its model, and ending a model session wrote a note
+        such as "Claude · opus session: <id>". Runs once, so a session the
+        person ends later is not brought back.
+        """
+        if self.get_setting("agents_backfilled", "") == "1":
+            return
+        rows = self._conn.execute(
+            "SELECT session_id, handle, backend, model, external_id, pending_id FROM agents "
+            "WHERE backend IN ('grok', 'claude')"
+        ).fetchall()
+        for row in rows:
+            sid, handle, backend = row["session_id"], row["handle"], row["backend"]
+            model = row["model"]
+            if not model:
+                model = self._last_model(sid, handle)
+            external = row["external_id"]
+            if not external and not row["pending_id"]:
+                external = self._noted_session(sid, handle, backend)
+            if model != row["model"] or external != row["external_id"]:
+                self._conn.execute(
+                    "UPDATE agents SET model = ?, external_id = ? "
+                    "WHERE session_id = ? AND handle = ?",
+                    (model, external, sid, handle),
+                )
+        self.set_setting("agents_backfilled", "1")
+
+    def _last_model(self, session_id: str, handle: str) -> str:
+        rows = self._conn.execute(
+            "SELECT metadata_json FROM turns WHERE session_id = ? AND agent = ? "
+            "AND actor = 'user' ORDER BY seq DESC",
+            (session_id, handle),
+        ).fetchall()
+        for row in rows:
+            try:
+                metadata = json.loads(row["metadata_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            model = metadata.get("model") if isinstance(metadata, dict) else None
+            if isinstance(model, str) and model.strip():
+                return model.strip()
+        return ""
+
+    def _noted_session(self, session_id: str, handle: str, backend: str) -> str:
+        """The newest "… session: <id>" note for this agent, if only it could have written it."""
+        same_backend = self._conn.execute(
+            "SELECT COUNT(*) FROM agents WHERE session_id = ? AND backend = ?",
+            (session_id, backend),
+        ).fetchone()[0]
+        rows = self._conn.execute(
+            "SELECT content FROM turns WHERE session_id = ? AND actor = 'system' "
+            "ORDER BY seq DESC",
+            (session_id,),
+        ).fetchall()
+        for row in rows:
+            match = _SESSION_NOTE.match((row["content"] or "").strip())
+            if not match:
+                continue
+            label, noted_handle, external = match.groups()
+            noted_backend = "claude" if label.startswith("Claude") else "grok"
+            if noted_backend != backend:
+                continue
+            if noted_handle:
+                if noted_handle == handle:
+                    return external
+                continue
+            if same_backend == 1:
+                return external
+        return ""
 
     def _table_names(self) -> set[str]:
         rows = self._conn.execute(
@@ -729,7 +813,7 @@ class Database:
 
     def list_agents(self, session_id: str) -> list[Agent]:
         rows = self._conn.execute(
-            "SELECT * FROM agents WHERE session_id = ? ORDER BY created_at ASC, handle ASC",
+            "SELECT * FROM agents WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
             (session_id,),
         ).fetchall()
         return [_agent(row) for row in rows]
