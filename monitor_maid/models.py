@@ -22,9 +22,11 @@ def display_actor(
     kind: str,
     visible_to_local: bool,
     metadata: dict | None = None,
+    agent: str = "",
 ) -> str:
-    if metadata and metadata.get("seed"):
-        source = str(metadata.get("source_kind") or "")
+    meta = metadata or {}
+    if meta.get("seed"):
+        source = str(meta.get("source_kind") or "")
         if source == "summary":
             return "Carried summary"
         if source in {"prompt", "conclusion"}:
@@ -41,15 +43,29 @@ def display_actor(
     if kind in {"prompt", "conclusion"}:
         return "Prompt"
     if kind == "command_result":
-        return "Host"
-    if kind in {"review", "verification", "refusal"} or actor == "grok":
+        return f"Host (@{agent})" if agent and agent != "local" else "Host"
+    if kind == "host_report":
+        return f"Host → @{agent}" if agent else "Host"
+    if actor == "user" and kind == "relay" and meta.get("from"):
+        return f"@{meta['from']} → @{agent or meta.get('to') or 'local'}"
+    if kind in {"review", "verification", "refusal"} and actor == "grok":
+        return "Grok"
+    if actor in {"local_llm", "grok", "claude"} and agent and agent not in {"local", "grok", "claude"}:
+        return f"@{agent}"
+    if actor == "grok":
         return "Grok"
     if actor == "claude":
         return "Claude"
     if actor == "user" and kind == "relay":
         return "You → local model"
-    if actor == "user" and not visible_to_local:
-        channel = str((metadata or {}).get("channel") or "")
+    if actor == "user" and agent and agent != "local":
+        if agent == "grok":
+            return "You → Grok"
+        if agent == "claude":
+            return "You → Claude"
+        return f"You → @{agent}"
+    if actor == "user" and not visible_to_local and not agent:
+        channel = str(meta.get("channel") or "")
         if channel == "claude":
             return "You → Claude"
         return "You → Grok"
@@ -73,9 +89,9 @@ class Session:
     execution_mode: str
     auto_limit: int
     auto_used: int
-    grok_relay_mode: str
-    grok_relay_limit: int
-    grok_relay_used: int
+    route_mode: str
+    route_limit: int
+    route_used: int
     monitor_mode: bool
     ollama_model: str | None
     cwd: str = ""
@@ -92,6 +108,9 @@ class Turn:
     created_at: str
     visible_to_local: bool
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Handle of the agent whose conversation this turn belongs to. Empty means
+    # a session-wide notice that no model sees.
+    agent: str = ""
 
 
 @dataclass
@@ -198,23 +217,34 @@ class SafetyAssessment:
 
 
 @dataclass
+class Step:
+    """One delivery to one agent inside a job.
+
+    When an agent's own loop of host commands has finished, its outcome goes
+    to ``reply_chain[0]``, so a chain of hand-offs unwinds back to the person.
+    """
+
+    handle: str
+    text: str | None
+    kind: str = "message"  # message, route, results, return, delegate
+    source: str = ""
+    report: str = ""
+    # Agents waiting for an outcome, nearest first. A route pushes its sender;
+    # a return pops it.
+    reply_chain: tuple[str, ...] = ()
+    stored: bool = False
+    final: bool = False
+    commands_before: frozenset[str] | None = None
+
+
+@dataclass
 class Job:
     kind: str
-    local_text: str | None = None
-    grok_text: str | None = None
-    allow_relay: bool = True
+    steps: list[Step] = field(default_factory=list)
     session_id: str | None = None
     on_done: Callable[[], None] | None = None
-    reply_kind: str = "message"
     store_notes: bool = True
-    # Set when a lane sends to Grok or Claude. Empty means the stored grok config.
-    agent: str = ""
-    agent_model: str = ""
-    agent_resume: str | None = None
-    agent_new_id: str | None = None
-    agent_approve: bool = False
-    agent_cwd: str = ""
-    lane: int = -1
+    label: str = ""
 
 
 @dataclass
@@ -246,6 +276,9 @@ class ForwardRequest:
     text: str
     partial: bool
     warnings: list[str]
+    source: str = ""
+    target: str = "local"
+    kind: str = "route"  # route, results, or return
 
 
 @dataclass

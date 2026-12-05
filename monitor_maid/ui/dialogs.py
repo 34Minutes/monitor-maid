@@ -228,13 +228,23 @@ class ApprovalDialog(QDialog):
 class ForwardDialog(QDialog):
     def __init__(self, request: ForwardRequest, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Send to the local model")
+        target = request.target or "local"
+        source = request.source or "host"
+        self.setWindowTitle(f"Hand off to @{target}")
         self.resize(640, 360)
         self.accepted_forward = False
         layout = QVBoxLayout(self)
+        if request.kind == "results":
+            text = f"Send these host results back to @{target}, which asked for the commands?"
+        elif request.kind == "return":
+            text = f"Send @{source}'s outcome back to @{target}, which handed it the task?"
+        else:
+            text = (
+                f"@{source} wants to hand this task to @{target}. "
+                "A local model is not told where it came from."
+            )
         intro = QLabel(
-            "This text would be sent to the local model as a user message. "
-            "The local model is not told where it came from."
+            text + " Don't send stops the rest of this hand-off chain."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -248,7 +258,7 @@ class ForwardDialog(QDialog):
         layout.addWidget(body, 1)
         row = QHBoxLayout()
         reject = QPushButton("Don't send")
-        accept = QPushButton("Send to local model")
+        accept = QPushButton(f"Send to @{target}")
         accept.setObjectName("primary")
         row.addWidget(reject)
         row.addStretch(1)
@@ -335,13 +345,13 @@ class SettingsDialog(QDialog):
             self.exec_mode.addItem(label, mode)
             self.relay_mode.addItem(label, mode)
         self.exec_mode.setCurrentIndex(max(0, self.exec_mode.findData(settings.default_execution_mode)))
-        self.relay_mode.setCurrentIndex(max(0, self.relay_mode.findData(settings.default_grok_relay_mode)))
+        self.relay_mode.setCurrentIndex(max(0, self.relay_mode.findData(settings.default_route_mode)))
         self.auto_limit = QSpinBox()
         self.auto_limit.setRange(0, 100)
         self.auto_limit.setValue(settings.default_auto_limit)
         self.relay_limit = QSpinBox()
         self.relay_limit.setRange(0, 100)
-        self.relay_limit.setValue(settings.default_grok_relay_limit)
+        self.relay_limit.setValue(settings.default_route_limit)
         self.relay_limit.setToolTip(
             "How many Grok and local round trips one Interact with Local click may run. "
             "The toolbar uses the same number and can be changed while Interact is running."
@@ -367,8 +377,8 @@ class SettingsDialog(QDialog):
         form.addRow("Ollama timeout (s)", self.ollama_timeout)
         form.addRow("Default execution", self.exec_mode)
         form.addRow("Auto limit N", self.auto_limit)
-        form.addRow("Default Grok forward", self.relay_mode)
-        form.addRow("Forward limit N", self.relay_limit)
+        form.addRow("Default hand-offs", self.relay_mode)
+        form.addRow("Hand-off limit N", self.relay_limit)
         form.addRow("Command timeout (s)", self.command_timeout)
         form.addRow("Summary timeout (s)", self.summary_timeout)
         form.addRow("Context budget (chars)", self.budget)
@@ -418,8 +428,8 @@ class SettingsDialog(QDialog):
             xai_timeout=self._kept_xai.xai_timeout,
             default_execution_mode=str(mode),
             default_auto_limit=self.auto_limit.value(),
-            default_grok_relay_mode=str(relay),
-            default_grok_relay_limit=self.relay_limit.value(),
+            default_route_mode=str(relay),
+            default_route_limit=self.relay_limit.value(),
             command_timeout=self.command_timeout.value(),
             summary_timeout=self.summary_timeout.value(),
             context_budget=self.budget.value(),

@@ -38,6 +38,17 @@ def _pick_ollama(window, lane: int) -> None:
     raise AssertionError("no Ollama model")
 
 
+def _sent_to_grok(window, job, text):
+    """The job sends text to the box's grok agent, which runs grok-test."""
+    assert job.kind == "send"
+    assert [(step.handle, step.text) for step in job.steps] == [("grok", text)]
+    agent = window.orchestrator.agent("grok")
+    assert agent is not None
+    assert agent.backend == "grok"
+    assert agent.model == "grok-test"
+    return agent
+
+
 def test_extra_boxes_close_and_end_their_model_session(tmp_path, qapp):
     db = Database(tmp_path / "maid.db")
     db.migrate()
@@ -203,13 +214,9 @@ def test_second_box_enter_sends_its_text_to_grok(tmp_path, qapp, monkeypatch):
     assert edit.toPlainText() == ""
     assert len(window.orchestrator.queue) == 1
     job = window.orchestrator.queue[0]
-    assert job.kind == "grok"
-    assert job.lane == 1
-    assert job.agent == "grok"
-    assert job.grok_text == "hello from box 2"
-    assert job.agent_model == "grok-test"
-    assert job.agent_cwd == str(tmp_path)
-    assert job.agent_new_id
+    agent = _sent_to_grok(window, job, "hello from box 2")
+    assert agent.pending_id
+    assert window.composer.lanes[1].binding.handle == "grok"
     assert window.composer.lanes[1].binding.started
     assert window.composer.lanes[1].binding.model_key == "grok:grok-test"
     assert window.composer.lanes[0].model_key() == lane0
@@ -248,10 +255,7 @@ def test_changing_the_second_box_model_sends_the_next_message_there(tmp_path, qa
 
     assert edit.toPlainText() == ""
     job = window.orchestrator.queue[0]
-    assert job.kind == "grok"
-    assert job.lane == 1
-    assert job.grok_text == "now grok"
-    assert job.agent_model == "grok-test"
+    _sent_to_grok(window, job, "now grok")
     assert window.composer.lanes[0].model_key() == lane0
     assert window.orchestrator.current().title == "Alpha"
     _close(window, qapp)
@@ -288,10 +292,7 @@ def test_session_details_model_save_still_sends_from_that_box(tmp_path, qapp, mo
 
     assert edit.toPlainText() == ""
     job = window.orchestrator.queue[0]
-    assert job.kind == "grok"
-    assert job.lane == 1
-    assert job.grok_text == "saved grok"
-    assert job.agent_model == "grok-test"
+    _sent_to_grok(window, job, "saved grok")
     assert window.orchestrator.current().cwd == str(tmp_path)
     _close(window, qapp)
     db.close()

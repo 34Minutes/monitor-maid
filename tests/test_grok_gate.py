@@ -46,7 +46,8 @@ def test_no_grok_binary_disables_grok_controls(tmp_path, qapp, monkeypatch):
     qapp.processEvents()
     labels = [label.text() for label in window.composer.findChildren(QLabel)]
     assert not any("PATH" in text for text in labels)
-    assert not window.relay_mode.isEnabled()
+    # Hand-offs apply to every agent, so the controls stay on without grok.
+    assert window.relay_mode.isEnabled()
     assert window.history.ask_local.isEnabled()
     assert window.composer.local_edit.isEnabled()
     grok_index = next(
@@ -130,7 +131,7 @@ def test_grok_binary_enables_grok_controls(tmp_path, qapp, monkeypatch):
     window.model_combo.setCurrentIndex(grok_index)
     qapp.processEvents()
     actions = [action.text() for action in window.composer.lanes[0].session_menu.actions()]
-    assert "Interact with local" in actions
+    assert "Delegate to local" in actions
     assert "Start session" in actions
     labels = [label.text() for label in window.composer.findChildren(QLabel)]
     assert not any("right box" in text for text in labels)

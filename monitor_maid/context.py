@@ -23,8 +23,13 @@ from monitor_maid.prompts import (
 )
 
 
-def is_local_context(turn: Turn) -> bool:
-    return bool(turn.visible_to_local) and turn.actor not in {"grok", "claude"}
+def is_local_context(turn: Turn, agent: str = "local") -> bool:
+    """True when this turn is part of the conversation of a stateless agent."""
+    if turn.actor in {"grok", "claude"}:
+        return False
+    if turn.agent:
+        return turn.agent == agent
+    return agent == "local" and bool(turn.visible_to_local)
 
 
 def shutdown_plan(turns: list[Turn]) -> str:
@@ -49,14 +54,20 @@ def shutdown_plan(turns: list[Turn]) -> str:
     return "note"
 
 
-def build_local_messages(turns: list[Turn], *, cwd: str | None = None) -> list[dict[str, str]]:
+def build_local_messages(
+    turns: list[Turn],
+    *,
+    cwd: str | None = None,
+    agent: str = "local",
+) -> list[dict[str, str]]:
+    """Chat messages for one stateless agent, rebuilt from its own turns."""
     messages: list[dict[str, str]] = [
         {"role": "system", "content": local_system_prompt(cwd)}
     ]
     for turn in turns:
-        if not is_local_context(turn):
+        if not is_local_context(turn, agent):
             continue
-        if turn.kind in {"summary", "conclusion", "review", "verification", "refusal"}:
+        if turn.kind in {"summary", "conclusion", "review", "verification", "refusal", "host_report"}:
             # Shutdown notes are not part of the live chat the model continues.
             # A reply marked as a prompt stays in the conversation.
             continue

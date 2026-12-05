@@ -17,19 +17,24 @@ A generic ```bash / ```sh fence is treated as ambiguous and always needs
 confirmation. An opened maid-exec fence with no closing fence is partial
 and is not executed.
 
-Grok may suggest text for the local model only inside:
+Any agent may hand a task to another agent by its handle:
 
-```maid-to-local
+```maid-to:local
 text that reads as a user message
 ```
 
-Those blocks are never executed as host commands by themselves.
+The receiver's outcome goes back to the sender. ``maid-to:local noreply``
+delivers the task and sends nothing back. ``maid-to-local`` is the older
+spelling of ``maid-to:local``. These blocks are never executed as host
+commands by themselves.
 """
 
 from __future__ import annotations
 
 import json
 import re
+
+from dataclasses import dataclass
 
 from monitor_maid.models import Instruction, RelayBlock
 
@@ -42,6 +47,11 @@ _BASH_FENCE = re.compile(
 )
 _RELAY = re.compile(r"```maid-to-local[^\n]*\n(.*?)```", re.IGNORECASE | re.DOTALL)
 _RELAY_PARTIAL = re.compile(r"```maid-to-local[^\n]*\n(.*)\Z", re.IGNORECASE | re.DOTALL)
+_ROUTE = re.compile(
+    r"```maid-to(?::([A-Za-z][\w-]*)|-(local))([^\n]*)\n(.*?)```",
+    re.IGNORECASE | re.DOTALL,
+)
+_ROUTE_OPEN = re.compile(r"```maid-to(?::[A-Za-z][\w-]*|-local)[^\n]*\n(.*)\Z", re.IGNORECASE | re.DOTALL)
 _PROMPT_FENCE = re.compile(r"```prompt[^\n]*\n(.*?)```", re.IGNORECASE | re.DOTALL)
 
 _OPS = {"shell", "write_file", "read_file", "start_process", "stop_process"}
@@ -119,8 +129,12 @@ def _from_object(raw: str, data: dict, *, ambiguous: bool) -> Instruction:
     return Instruction(op=op, raw=raw, pid=pid, ambiguous=ambiguous)
 
 
-def parse_instructions(text: str) -> list[Instruction]:
-    """Return explicit instructions. Generic shell fences are included only when no maid-exec block exists."""
+def parse_instructions(text: str, *, explicit_only: bool = False) -> list[Instruction]:
+    """Return explicit instructions. Generic shell fences are included only when no maid-exec block exists.
+
+    explicit_only drops generic shell fences altogether. Coding agents show
+    shell examples all the time, and those are not requests.
+    """
     if not text:
         return []
     found: list[Instruction] = []
@@ -149,6 +163,13 @@ def parse_instructions(text: str) -> list[Instruction]:
         else:
             found.append(_from_object(body, data, ambiguous=False))
 
+    if explicit_only:
+        partial_only = _MAID_PARTIAL.search(_MAID_FENCE.sub("", text))
+        if partial_only and partial_only.group(1).strip():
+            found.append(
+                Instruction(op="shell", raw=partial_only.group(1).strip(), partial=True)
+            )
+        return found
     closed = _MAID_FENCE.sub("", text)
     partial = _MAID_PARTIAL.search(closed)
     if partial and partial.group(1).strip():
@@ -215,3 +236,39 @@ def parse_prompts(text: str) -> list[str]:
         if body:
             found.append(body)
     return found
+
+
+@dataclass
+class RouteBlock:
+    """One closed maid-to fence."""
+
+    target: str
+    text: str
+    reply: bool = True
+
+
+def parse_routes(text: str) -> list[RouteBlock]:
+    """Closed maid-to fences in order. An unclosed fence is never a route."""
+    if not text:
+        return []
+    found: list[RouteBlock] = []
+    for match in _ROUTE.finditer(text):
+        target = (match.group(1) or match.group(2) or "").strip().lower()
+        flags = (match.group(3) or "").lower().split()
+        body = scrub_relay(match.group(4) or "")
+        if target and body:
+            found.append(RouteBlock(target=target, text=body, reply="noreply" not in flags))
+    return found
+
+
+def has_open_route(text: str) -> bool:
+    """True when a maid-to fence was opened and never closed."""
+    return bool(text and _ROUTE_OPEN.search(_ROUTE.sub("", text)))
+
+
+def strip_fences(text: str) -> str:
+    """Reply text without host-command and route fences, for a short report."""
+    cleaned = _MAID_FENCE.sub("", text or "")
+    cleaned = _PREFIX.sub("", cleaned)
+    cleaned = _ROUTE.sub("", cleaned)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()

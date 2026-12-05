@@ -173,14 +173,14 @@ class MainWindow(QMainWindow):
         self.relay_limit = QSpinBox()
         self.relay_limit.setRange(0, 100)
         self.relay_limit.setToolTip(
-            "Round trips for one Interact with Local click. "
-            "Grok assigns a task, the local model works, the wrapper runs commands, "
-            "and the result goes back to Grok. "
-            "Change this while Interact is running and the next round uses the new number."
+            "Hand-offs for one message you send. A hand-off is any delivery from one "
+            "model to another: a maid-to task, host results sent back to the model "
+            "that asked for them, or an outcome returned to the sender. "
+            "Change this while a chain is running and the next hand-off uses the new number."
         )
         self.relay_mode.setToolTip(
-            "Kept with the session. Interact with Local does not use this mode. "
-            "It always runs up to Forward N."
+            "Manual asks before every hand-off. Auto up to N runs N hand-offs, then asks. "
+            "Fully automatic stops after 25."
         )
         for mode, label in MODE_LABELS.items():
             self.exec_mode.addItem(label, mode)
@@ -194,7 +194,7 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.exec_mode)
         row2.addWidget(QLabel("N"))
         row2.addWidget(self.exec_limit)
-        row2.addWidget(QLabel("Forward"))
+        row2.addWidget(QLabel("Hand-offs"))
         row2.addWidget(self.relay_mode)
         row2.addWidget(QLabel("N"))
         row2.addWidget(self.relay_limit)
@@ -346,6 +346,7 @@ class MainWindow(QMainWindow):
         orch.shutdown_progress.connect(self.progress.setLabelText)
         orch.grok_live.connect(self.transcript.set_live)
         orch.follow_up.connect(self._offer_follow_up)
+        orch.agent_bound.connect(self._on_agent_bound)
         self._grok_job_done.connect(self._on_grok_job)
         self._models_listed.connect(self._on_models_listed, Qt.ConnectionType.QueuedConnection)
         self._model_switch_done.connect(
@@ -465,8 +466,8 @@ class MainWindow(QMainWindow):
             return
         self.exec_mode.setCurrentIndex(max(0, self.exec_mode.findData(session.execution_mode)))
         self.exec_limit.setValue(session.auto_limit)
-        self.relay_mode.setCurrentIndex(max(0, self.relay_mode.findData(session.grok_relay_mode)))
-        self.relay_limit.setValue(session.grok_relay_limit)
+        self.relay_mode.setCurrentIndex(max(0, self.relay_mode.findData(session.route_mode)))
+        self.relay_limit.setValue(session.route_limit)
         closed = session.status != "open"
         self.closed_banner.setVisible(closed)
         self.act_reopen.setEnabled(closed)
@@ -475,7 +476,7 @@ class MainWindow(QMainWindow):
         self.composer.set_input_enabled(can_type)
         self.used_label.setText(
             f"auto {session.auto_used}/{session.auto_limit}   "
-            f"forward {session.grok_relay_used}/{session.grok_relay_limit}"
+            f"hand-offs {session.route_used}/{session.route_limit}"
         )
         model = session.ollama_model or Settings.load(self.db).ollama_model
         self._fill_model_combo(model)
@@ -498,6 +499,7 @@ class MainWindow(QMainWindow):
         self._lane_owner = owner
         for lane in self.composer.lanes:
             lane.binding = LaneBinding()
+            lane.show_handle("")
 
     def _reload_transcript(self) -> None:
         session = self.orchestrator.current()
@@ -1088,26 +1090,63 @@ class MainWindow(QMainWindow):
             return
         lane = self.composer.lanes[index]
         self._follow_lane = index
-        if model.backend == "ollama":
-            self.orchestrator.set_ollama_model(model.model)
-            if not self.orchestrator.submit_local(text):
-                self.composer.restore(index, text)
-            return
-        sent = self.orchestrator.submit_agent(
-            text,
-            backend=model.backend,
-            model=model.model,
-            resume_id=lane.binding.session_id if lane.binding.bound else None,
-            new_session_id=None if lane.binding.bound else lane.binding.pending_session_id,
-            always_approve=lane.binding.always_approve,
-            cwd=session.cwd or self.orchestrator.cwd,
-            lane=index,
-        )
-        if not sent:
+        handle = self._sync_agent(index)
+        if handle is None or not self.orchestrator.send(handle, text):
             self.composer.restore(index, text)
             return
         if model.backend == "grok":
             self._save_grok_config(lane, model.model)
+
+    def _lane_handle(self, index: int, model: RegisteredModel) -> str:
+        """Keep this box's handle while the backend stays the same. Otherwise pick a free one."""
+        lane = self.composer.lanes[index]
+        current = lane.binding.handle
+        if current:
+            agent = self.orchestrator.agent(current)
+            if agent is None or agent.backend == model.backend:
+                return current
+        taken = {
+            other.binding.handle
+            for other in self.composer.lanes
+            if other is not lane and other.binding.handle
+        }
+        return self.orchestrator.free_handle(model.backend, taken)
+
+    def _sync_agent(self, index: int) -> str | None:
+        """Write this box's model and CLI session to its agent in the wrapper session."""
+        lane = self.composer.lanes[index]
+        model = self.composer.model_at(index)
+        if model is None or self.orchestrator.current() is None:
+            return None
+        handle = self._lane_handle(index, model)
+        binding = lane.binding
+        if model.backend == "ollama":
+            agent = self.orchestrator.ensure_agent(handle, "ollama", model.model)
+        else:
+            agent = self.orchestrator.ensure_agent(
+                handle,
+                model.backend,
+                model.model,
+                external_id=binding.session_id if binding.bound else "",
+                pending_id="" if binding.bound else binding.pending_session_id,
+                always_approve=binding.always_approve,
+            )
+        if agent is None:
+            return None
+        binding.handle = handle
+        lane.show_handle(handle)
+        return handle
+
+    def _on_agent_bound(self, handle: str, session_id: str) -> None:
+        """A routed hand-off can start a CLI session in a box that did not send."""
+        for lane in self.composer.lanes:
+            if lane.binding.handle != handle:
+                continue
+            lane.binding.started = True
+            lane.binding.bound = True
+            lane.binding.session_id = session_id
+            lane.binding.pending_session_id = ""
+        self._reload_details()
 
     def _selected(self):
         items = self.history.selected_items()
@@ -1173,6 +1212,7 @@ class MainWindow(QMainWindow):
             self.status_label.setText(
                 f"New {model.label} session on {session.title}. Type in this box and press Enter."
             )
+        self._sync_agent(index)
         self.composer.focus_lane(index)
         self._reload_details()
 
@@ -1192,6 +1232,7 @@ class MainWindow(QMainWindow):
                 self.orchestrator.reopen_current()
             self.orchestrator.set_ollama_model(model.model)
             self.composer.lanes[index].binding = LaneBinding(started=True, model_key=model.key)
+            self._sync_agent(index)
             current = self.orchestrator.current()
             title = current.title if current else "this session"
             self.status_label.setText(
@@ -1242,6 +1283,7 @@ class MainWindow(QMainWindow):
         )
         if model.backend == "grok":
             self._save_grok_config(lane, model.model)
+        self._sync_agent(index)
         self._grok_connected = model.backend == "grok"
         self.status_label.setText(
             f"Resumed {model.label}. Type in this box and press Enter. "
@@ -1389,6 +1431,7 @@ class MainWindow(QMainWindow):
             )
             if model.backend == "grok":
                 self._save_grok_config(lane, model.model)
+        self._sync_agent(index)
         self._reload_details()
         return True
 
@@ -1416,7 +1459,7 @@ class MainWindow(QMainWindow):
         binding = lane.binding
         session = self.orchestrator.current()
         self._note_closed_model_session(index, binding)
-        lane.binding = LaneBinding()
+        lane.binding = LaneBinding(handle=binding.handle)
         title = session.title if session else "the wrapper session"
         if closing_box:
             self._reload_details()
@@ -1687,16 +1730,23 @@ class MainWindow(QMainWindow):
         if (
             lane is None
             or model is None
-            or model.backend != "grok"
+            or model.backend not in {"grok", "claude"}
             or not (lane.binding.bound or lane.binding.pending_session_id)
         ):
-            self.status_label.setText("Start or resume Grok in this box first.")
+            self.status_label.setText("Start or resume Grok or Claude in this box first.")
             return
-        self._save_grok_config(lane, model.model)
+        if model.backend == "grok":
+            self._save_grok_config(lane, model.model)
+        handle = self._sync_agent(index)
         self._follow_lane = index
-        if not self.orchestrator.submit_interact():
+        worker = "local"
+        for agent in self.orchestrator.agents():
+            if agent.stateless:
+                worker = agent.handle
+                break
+        if handle is None or not self.orchestrator.delegate(handle, worker):
             if not self.status_label.text():
-                self.status_label.setText("Could not start Interact with Local.")
+                self.status_label.setText("Could not start Delegate to local.")
 
     def _ask_local(self) -> None:
         items = self._selected()
@@ -1792,11 +1842,7 @@ class MainWindow(QMainWindow):
         ready = grok_available()
         missing = "The grok command is not on PATH."
         self._sync_prompt_grok_action()
-        self.relay_mode.setEnabled(ready)
-        self.relay_limit.setEnabled(ready)
-        if not ready:
-            self.relay_mode.setToolTip(missing)
-            self.relay_limit.setToolTip(missing)
+        del ready, missing
 
     def _show_ollama(self, status: str) -> None:
         hints = {

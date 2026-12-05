@@ -71,8 +71,8 @@ def test_browse_deletes_a_session_and_keeps_the_rest(tmp_path, qapp):
         title="Discard me",
         execution_mode="manual",
         auto_limit=4,
-        grok_relay_mode="manual",
-        grok_relay_limit=4,
+        route_mode="manual",
+        route_limit=4,
         monitor_mode=False,
         ollama_model="llama3.2",
     )

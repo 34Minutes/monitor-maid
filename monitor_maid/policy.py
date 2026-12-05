@@ -234,6 +234,34 @@ def plan_relay(mode: str, used: int, limit: int, *, partial: bool) -> str:
     return "manual"
 
 
+# Fully automatic routing still stops here, so two models cannot hand work
+# back and forth forever on the user's account.
+ROUTE_HARD_CAP = 25
+
+
+def plan_route(mode: str, used: int, limit: int) -> str:
+    """How to treat the next hop between agents: auto, ask, or stop.
+
+    Every delivery from one model to another counts: a task, host results sent
+    back, and an outcome returned to the sender. The count resets with each
+    message the person sends.
+    """
+    if mode == "automatic":
+        return "auto" if used < ROUTE_HARD_CAP else "stop"
+    if mode == "auto_n" and used < max(0, limit):
+        return "auto"
+    return "ask"
+
+
+def route_final(mode: str, used: int, limit: int) -> bool:
+    """True when the hop just taken was the last automatic one."""
+    if mode == "automatic":
+        return used >= ROUTE_HARD_CAP
+    if mode == "auto_n":
+        return used >= max(0, limit)
+    return False
+
+
 def escapes_cwd(path: str | None, cwd: str) -> bool:
     if not path:
         return False

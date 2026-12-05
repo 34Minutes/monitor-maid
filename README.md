@@ -161,7 +161,7 @@ Host commands run as the user who opened the app. They receive that user's login
 
 **Ask Local**, under the left box, sends that box to the local model only. **Ask Grok**, under the right box, sends that box to the Grok Build session only. The local model is not part of an Ask Grok turn, and Grok is not part of an Ask Local turn. Checked history rows are included with Ask Grok when any are ticked. Text in the left box is not sent to Grok.
 
-**Interact with Local**, under the Grok box, is the handoff. Grok is asked for one task in a `maid-to-local` fence. The local model sees that task and its own earlier chat, not Grok's private conversation. If it asks for host commands, the wrapper runs them. Grok then receives only the wrapper's report (what ran, the status, the exit code, and stdout or stderr), not the local model's other text. That repeats until Grok sends no task, or until Forward N round trips have run. The default is 4. Change N on the toolbar while it is running and the next round uses the new number. Command approval is still the Run control, separate from N.
+**Delegate to local**, in the Session menu of a Grok or Claude box, asks that model for one task for the local model. It is a hand-off like any other (see [Agents and hand-offs](#agents-and-hand-offs)).
 
 The Grok box is always there. Type in it when you want Grok's view without adding that question to the local model's task. Enter in that box sends it to Grok. **⌘/Ctrl+Shift+Enter** there sends the local box and the Grok box.
 
@@ -170,17 +170,33 @@ The Grok box is always there. Type in it when you want Grok's view without addin
 - **Send to both** runs the local model first, then Grok. Messages wait in a queue; a later send does not start until the earlier one has finished, so turns cannot interleave.
 - A missing `grok` command, a sign-in error, and a non-zero exit are written in the status bar and as a host notice in the chat. **Retry** sends the failed half again. A refusal is shown and is not forwarded.
 
-Interact with Local is how Grok assigns work. The task has to be a closed fence:
+## Agents and hand-offs
+
+Every model in a session is an **agent** with a handle: `local` for the first Ollama box, `claude` and `grok` for those, and `local2`, `claude2` … when two boxes use the same kind. The handle is shown at the left of each box. It stays when you change the model behind it, so switching the local model keeps that agent's conversation. Agents are stored on the wrapper session, so a model can hand work to an agent that has no box open.
+
+Ollama agents are rebuilt from their own turns on every call. Each agent sees only the turns addressed to it, its own replies, and the results of its own commands. Grok and Claude keep their own history in their CLI session, so the app sends them only the new message. The first message to a new Grok or Claude session starts with a short note listing the other agents and how to address them.
+
+Any agent can hand a task to another with a closed fence:
 
 ````
-```maid-to-local
-text that reads as a normal user message
+```maid-to:local
+Read README.md and list the section headings.
 ```
 ````
 
-An unclosed fence is not sent. A leading “Grok:” is removed. The local model is not told that another model wrote it. Forward N counts those round trips for the current click. It is not the host-command auto limit, and it does not use the lifetime forward counter.
+The app delivers the task. A local model is not told who wrote it. When the receiver has finished, including any host commands it asked for, its reply and a report of the commands go back to the sender. Write `maid-to:local noreply` when the sender does not need the outcome. `maid-to-local` still works and means `maid-to:local`. An unclosed fence or an unknown handle is not sent, and the transcript says so.
 
-Command review, when you press **Ask Grok to review** (or enable it for automatic runs), is a separate one-shot `grok -p` and does not resume the coding session. The reply must come back as `VERDICT: safe|unsafe|unsure`. `safe` does not bypass a block or the denylist. `unsafe` or a failed review drops an automatic run back to the dialog. The review is kept on the command row and in a Grok turn. It is not copied into the local prompt.
+When an agent asks for host commands, the results go back to that agent so it can continue. A local model sees them in its own turns. Grok or Claude receives a report. A generic ` ```bash ` fence from Grok or Claude is treated as an example, not a request. Only `maid-exec` counts.
+
+**Hand-offs** on the toolbar control every delivery from one model to another: a task, host results sent back, and an outcome returned to the sender. N is the budget for one message you send, and it starts again at 0 with your next message.
+
+| Mode | Behaviour |
+| --- | --- |
+| Manual approval | Every hand-off opens a dialog. **Don't send** stops the rest of the chain. |
+| Auto up to N, then manual | Default. The first N hand-offs run on their own, then each one asks. The hand-off that uses up N tells the model the budget is used up. |
+| Fully automatic | Hand-offs run on their own and stop after 25, so two models cannot pass work back and forth without end. |
+
+Command approval is still the Run control. It is separate from hand-offs.
 
 ## History selection
 
@@ -188,14 +204,14 @@ The History tab lists questions, answers, summaries, prompts, and Grok notes, wi
 
 - **Ask Grok**, under the Grok box, sends that box plus any checked rows. The local model does not see that exchange.
 - **Send to local** sends the checked rows as a user message. Grok notes are relabeled and are not introduced as Grok.
-- **Interact with Local**, under the Grok box, asks the current Grok Build session for a task, runs host commands the local model requests, and returns the wrapper's results to Grok.
+- **Delegate to local**, in a Grok or Claude box's Session menu, asks that model for a task for the local model. See [Agents and hand-offs](#agents-and-hand-offs).
 - Right-click a row to view that summary or prompt, or to start a new session from the ticked rows.
 
 **Export** writes Markdown or plain text with the actor, timestamp, and content, including summaries, prompts, and the command log. If rows are checked, you can export just those. **Print** sends the same transcript to the printer.
 
 ## Settings
 
-Ollama URL and model, the default execution and forward modes, N, command and summary timeouts, the character budget, and the denylist. Invalid regexes are rejected instead of saved. **Test Ollama** checks Ollama. **Test grok** runs `grok --version`. **Refresh models** fills the Ollama model list. If the name in the box is not installed, the first installed model is selected. Save to apply it to the session you have open. The Grok directory, session, and model are chosen from the Grok menu, not from this dialog.
+Ollama URL and model, the default execution and hand-off modes, N, command and summary timeouts, the character budget, and the denylist. Invalid regexes are rejected instead of saved. **Test Ollama** checks Ollama. **Test grok** runs `grok --version`. **Refresh models** fills the Ollama model list. If the name in the box is not installed, the first installed model is selected. Save to apply it to the session you have open. The Grok directory, session, and model are chosen from the Grok menu, not from this dialog.
 
 ## Grok Build sessions
 

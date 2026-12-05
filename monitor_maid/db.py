@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from monitor_maid.agents import BACKENDS, Agent, legacy_agent
 from monitor_maid.models import (
     CommandRecord,
     Prompt,
@@ -35,9 +36,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     execution_mode TEXT NOT NULL,
     auto_limit INTEGER NOT NULL DEFAULT 4,
     auto_used INTEGER NOT NULL DEFAULT 0,
-    grok_relay_mode TEXT NOT NULL,
-    grok_relay_limit INTEGER NOT NULL DEFAULT 4,
-    grok_relay_used INTEGER NOT NULL DEFAULT 0,
+    route_mode TEXT NOT NULL,
+    route_limit INTEGER NOT NULL DEFAULT 4,
+    route_used INTEGER NOT NULL DEFAULT 0,
     monitor_mode INTEGER NOT NULL DEFAULT 0,
     ollama_model TEXT,
     cwd TEXT NOT NULL DEFAULT ''
@@ -53,7 +54,20 @@ CREATE TABLE IF NOT EXISTS turns (
     created_at TEXT NOT NULL,
     visible_to_local INTEGER NOT NULL DEFAULT 1,
     metadata_json TEXT NOT NULL DEFAULT '{}',
+    agent TEXT NOT NULL DEFAULT '',
     UNIQUE(session_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    handle TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    external_id TEXT NOT NULL DEFAULT '',
+    pending_id TEXT NOT NULL DEFAULT '',
+    always_approve INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(session_id, handle)
 );
 
 CREATE TABLE IF NOT EXISTS summaries (
@@ -113,9 +127,9 @@ _SESSION_FIELDS = {
     "execution_mode",
     "auto_limit",
     "auto_used",
-    "grok_relay_mode",
-    "grok_relay_limit",
-    "grok_relay_used",
+    "route_mode",
+    "route_limit",
+    "route_used",
     "monitor_mode",
     "ollama_model",
     "cwd",
@@ -149,12 +163,83 @@ class Database:
 
     def migrate(self) -> None:
         self._rename_conclusions_to_prompts()
+        self._rename_relay_columns()
         self._conn.executescript(SCHEMA)
         self._ensure_session_cwd()
+        self._ensure_turn_agents()
+        self._ensure_session_agents()
         self._finish_prompt_migration()
-        if not self.get_setting("schema_version"):
-            self.set_setting("schema_version", "1")
+        self.set_setting("schema_version", "2")
         self._conn.commit()
+
+    def _columns(self, table: str) -> set[str]:
+        return {
+            str(row["name"])
+            for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+
+    def _rename_relay_columns(self) -> None:
+        """Grok-only forward settings became the route budget for every agent."""
+        if "sessions" not in self._table_names():
+            return
+        columns = self._columns("sessions")
+        for old, new in (
+            ("grok_relay_mode", "route_mode"),
+            ("grok_relay_limit", "route_limit"),
+            ("grok_relay_used", "route_used"),
+        ):
+            if old in columns and new not in columns:
+                self._conn.execute(f"ALTER TABLE sessions RENAME COLUMN {old} TO {new}")
+
+    def _ensure_turn_agents(self) -> None:
+        """Give every stored turn the handle of the conversation it belongs to."""
+        if "agent" not in self._columns("turns"):
+            self._conn.execute("ALTER TABLE turns ADD COLUMN agent TEXT NOT NULL DEFAULT ''")
+            rows = self._conn.execute(
+                "SELECT id, actor, visible_to_local, metadata_json FROM turns"
+            ).fetchall()
+            for row in rows:
+                try:
+                    metadata = json.loads(row["metadata_json"] or "{}")
+                except json.JSONDecodeError:
+                    metadata = {}
+                handle = legacy_agent(
+                    str(row["actor"]),
+                    bool(row["visible_to_local"]),
+                    metadata if isinstance(metadata, dict) else {},
+                )
+                if handle:
+                    self._conn.execute(
+                        "UPDATE turns SET agent = ? WHERE id = ?", (handle, row["id"])
+                    )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_turns_agent ON turns(session_id, agent, seq)"
+        )
+
+    def _ensure_session_agents(self) -> None:
+        """Every session has the local agent its turns were written for."""
+        rows = self._conn.execute(
+            "SELECT id, ollama_model, created_at FROM sessions "
+            "WHERE id NOT IN (SELECT session_id FROM agents WHERE handle = 'local')"
+        ).fetchall()
+        for row in rows:
+            self._conn.execute(
+                "INSERT INTO agents (session_id, handle, backend, model, created_at) "
+                "VALUES (?, 'local', 'ollama', ?, ?)",
+                (row["id"], row["ollama_model"] or "", row["created_at"]),
+            )
+        for backend in ("grok", "claude"):
+            rows = self._conn.execute(
+                "SELECT DISTINCT session_id FROM turns WHERE agent = ? "
+                "AND session_id NOT IN (SELECT session_id FROM agents WHERE handle = ?)",
+                (backend, backend),
+            ).fetchall()
+            for row in rows:
+                self._conn.execute(
+                    "INSERT INTO agents (session_id, handle, backend, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (row["session_id"], backend, backend, utc_now()),
+                )
 
     def _table_names(self) -> set[str]:
         rows = self._conn.execute(
@@ -247,8 +332,8 @@ class Database:
         title: str,
         execution_mode: str,
         auto_limit: int,
-        grok_relay_mode: str,
-        grok_relay_limit: int,
+        route_mode: str,
+        route_limit: int,
         monitor_mode: bool,
         ollama_model: str | None,
         cwd: str = "",
@@ -260,7 +345,7 @@ class Database:
             INSERT INTO sessions (
                 id, title, created_at, updated_at, closed_at, status,
                 execution_mode, auto_limit, auto_used,
-                grok_relay_mode, grok_relay_limit, grok_relay_used,
+                route_mode, route_limit, route_used,
                 monitor_mode, ollama_model, cwd
             ) VALUES (?, ?, ?, ?, NULL, 'open', ?, ?, 0, ?, ?, 0, ?, ?, ?)
             """,
@@ -271,12 +356,17 @@ class Database:
                 now,
                 execution_mode,
                 auto_limit,
-                grok_relay_mode,
-                grok_relay_limit,
+                route_mode,
+                route_limit,
                 1 if monitor_mode else 0,
                 ollama_model,
                 cwd,
             ),
+        )
+        self._conn.execute(
+            "INSERT INTO agents (session_id, handle, backend, model, created_at) "
+            "VALUES (?, 'local', 'ollama', ?, ?)",
+            (session_id, ollama_model or "", now),
         )
         self._conn.commit()
         session = self.get_session(session_id)
@@ -316,6 +406,7 @@ class Database:
         ).fetchone()["n"]
         if turns:
             return False
+        self._conn.execute("DELETE FROM agents WHERE session_id = ?", (session_id,))
         self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         self._conn.commit()
         return True
@@ -332,7 +423,7 @@ class Database:
             ).fetchall()
         ]
         try:
-            for table in ("commands", "turns", "summaries", "prompts", "processes"):
+            for table in ("commands", "turns", "summaries", "prompts", "processes", "agents"):
                 self._conn.execute(
                     f"DELETE FROM {table} WHERE session_id = ?",
                     (session_id,),
@@ -373,10 +464,28 @@ class Database:
         content: str,
         visible_to_local: bool = True,
         metadata: dict | None = None,
+        agent: str | None = None,
     ) -> Turn:
-        # Grok never enters the local model's context, even if a caller asks.
-        if actor in {"grok", "claude"}:
-            visible_to_local = False
+        """Store one turn under the conversation of ``agent``.
+
+        Without ``agent`` the old rule applies: visible turns belong to the
+        local agent, and Grok or Claude turns to those agents. A session
+        agent's reply never enters a stateless model's context.
+        """
+        if agent is None:
+            if actor in {"grok", "claude"}:
+                visible_to_local = False
+            agent = legacy_agent(actor, visible_to_local, metadata)
+        else:
+            row = self._conn.execute(
+                "SELECT backend FROM agents WHERE session_id = ? AND handle = ?",
+                (session_id, agent),
+            ).fetchone()
+            stateless = (row is None and agent == "local") or (
+                row is not None and BACKENDS.get(str(row["backend"])) is not None
+                and BACKENDS[str(row["backend"])].stateless
+            )
+            visible_to_local = bool(agent) and stateless
         now = utc_now()
         seq_row = self._conn.execute(
             "SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM turns WHERE session_id = ?",
@@ -387,8 +496,8 @@ class Database:
             """
             INSERT INTO turns (
                 id, session_id, seq, actor, kind, content, created_at,
-                visible_to_local, metadata_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                visible_to_local, metadata_json, agent
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 turn_id,
@@ -400,9 +509,10 @@ class Database:
                 now,
                 1 if visible_to_local else 0,
                 json.dumps(metadata or {}),
+                agent,
             ),
         )
-        title = self._maybe_title(session_id, actor, kind, content, visible_to_local)
+        title = self._maybe_title(session_id, actor, kind, content, metadata)
         if title:
             self._conn.execute(
                 "UPDATE sessions SET updated_at = ?, title = ? WHERE id = ?",
@@ -615,15 +725,69 @@ class Database:
             for record in self.list_processes(running_only=True)
         }
 
+    # --- agents ------------------------------------------------------------
+
+    def list_agents(self, session_id: str) -> list[Agent]:
+        rows = self._conn.execute(
+            "SELECT * FROM agents WHERE session_id = ? ORDER BY created_at ASC, handle ASC",
+            (session_id,),
+        ).fetchall()
+        return [_agent(row) for row in rows]
+
+    def get_agent(self, session_id: str, handle: str) -> Agent | None:
+        row = self._conn.execute(
+            "SELECT * FROM agents WHERE session_id = ? AND handle = ?",
+            (session_id, handle),
+        ).fetchone()
+        return _agent(row) if row else None
+
+    def save_agent(self, agent: Agent) -> Agent:
+        """Insert or replace one agent. The handle is its identity in the session."""
+        if agent.backend not in BACKENDS:
+            raise ValueError(f"Unknown backend: {agent.backend}")
+        existing = self.get_agent(agent.session_id, agent.handle)
+        created = existing.created_at if existing else (agent.created_at or utc_now())
+        self._conn.execute(
+            """
+            INSERT INTO agents (
+                session_id, handle, backend, model, external_id, pending_id,
+                always_approve, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id, handle) DO UPDATE SET
+                backend = excluded.backend,
+                model = excluded.model,
+                external_id = excluded.external_id,
+                pending_id = excluded.pending_id,
+                always_approve = excluded.always_approve
+            """,
+            (
+                agent.session_id,
+                agent.handle,
+                agent.backend,
+                agent.model,
+                agent.external_id,
+                agent.pending_id,
+                1 if agent.always_approve else 0,
+                created,
+            ),
+        )
+        self._conn.commit()
+        saved = self.get_agent(agent.session_id, agent.handle)
+        assert saved is not None
+        return saved
+
     def _maybe_title(
         self,
         session_id: str,
         actor: str,
         kind: str,
         content: str,
-        visible_to_local: bool,
+        metadata: dict | None,
     ) -> str | None:
-        if actor != "user" or not visible_to_local or kind not in {"message", "relay"}:
+        # The person's own first message names the session, whichever agent it went to.
+        if actor != "user" or kind != "message" or (metadata or {}).get("from"):
+            return None
+        if (metadata or {}).get("interact") or (metadata or {}).get("delegate"):
             return None
         session = self.get_session(session_id)
         if session is None or session.title != "New session":
@@ -651,9 +815,9 @@ def _session(row: sqlite3.Row) -> Session:
         execution_mode=row["execution_mode"],
         auto_limit=int(row["auto_limit"]),
         auto_used=int(row["auto_used"]),
-        grok_relay_mode=row["grok_relay_mode"],
-        grok_relay_limit=int(row["grok_relay_limit"]),
-        grok_relay_used=int(row["grok_relay_used"]),
+        route_mode=row["route_mode"],
+        route_limit=int(row["route_limit"]),
+        route_used=int(row["route_used"]),
         monitor_mode=bool(row["monitor_mode"]),
         ollama_model=row["ollama_model"],
         cwd=str(row["cwd"] or "") if "cwd" in row.keys() else "",
@@ -677,12 +841,13 @@ def _turn(row: sqlite3.Row) -> Turn:
         created_at=row["created_at"],
         visible_to_local=bool(row["visible_to_local"]),
         metadata=metadata,
+        agent=str(row["agent"] or "") if "agent" in row.keys() else "",
     )
 
 
 def _prompt(row: sqlite3.Row) -> Prompt:
     author = "local_llm"
-    if "author" in row.keys() and row["author"] in {"local_llm", "grok"}:
+    if "author" in row.keys() and row["author"] in {"local_llm", "grok", "claude"}:
         author = str(row["author"])
     return Prompt(
         id=row["id"],
@@ -712,4 +877,17 @@ def _command(row: sqlite3.Row) -> CommandRecord:
         started_at=row["started_at"],
         finished_at=row["finished_at"],
         timeout_s=row["timeout_s"],
+    )
+
+
+def _agent(row: sqlite3.Row) -> Agent:
+    return Agent(
+        session_id=row["session_id"],
+        handle=row["handle"],
+        backend=row["backend"],
+        model=row["model"] or "",
+        external_id=row["external_id"] or "",
+        pending_id=row["pending_id"] or "",
+        always_approve=bool(row["always_approve"]),
+        created_at=row["created_at"],
     )

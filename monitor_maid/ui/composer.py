@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QMenu,
     QPlainTextEdit,
@@ -96,6 +97,8 @@ class LaneBinding:
     pending_session_id: str = ""
     always_approve: bool = False
     model_key: str = ""
+    # The agent this box talks to, such as local, claude or grok.
+    handle: str = ""
 
 
 class InputLane(QWidget):
@@ -139,6 +142,13 @@ class InputLane(QWidget):
         self.close_button.setToolTip("Close this box and end its model session.")
         self.close_button.clicked.connect(self.close_requested.emit)
         self.close_button.setVisible(index > 0)
+        self.handle_label = QLabel("")
+        self.handle_label.setObjectName(f"laneHandle{index}")
+        self.handle_label.setToolTip(
+            "This box's agent. Other models hand it work with a maid-to fence "
+            "that names this handle."
+        )
+        header.addWidget(self.handle_label)
         header.addWidget(self.model, 1)
         header.addWidget(self.name_edit, 1)
         header.addWidget(self.session_button)
@@ -171,11 +181,10 @@ class InputLane(QWidget):
         backend = key.split(":", 1)[0]
         if backend in {"grok", "claude"}:
             self.session_menu.addSeparator()
-            if backend == "grok":
-                self.session_menu.addAction(
-                    "Interact with local",
-                    lambda: self.action.emit("interact"),
-                )
+            self.session_menu.addAction(
+                "Delegate to local",
+                lambda: self.action.emit("interact"),
+            )
             self.session_menu.addAction(
                 "Export transcript…",
                 lambda: self.action.emit("export"),
@@ -194,6 +203,9 @@ class InputLane(QWidget):
         self.edit.setPlaceholderText(
             f"Message {label}. {keys} History stays on the wrapper session."
         )
+
+    def show_handle(self, handle: str) -> None:
+        self.handle_label.setText(f"@{handle}" if handle else "")
 
     def set_index(self, index: int) -> None:
         """Renumber this box after another box closes."""

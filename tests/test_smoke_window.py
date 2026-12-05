@@ -54,7 +54,7 @@ def test_empty_session_shuts_down_cleanly(tmp_path, qapp):
     assert window.session_combo.count() == 1
     assert window.orchestrator.current() is not None
     assert window.orchestrator.current().execution_mode == "manual"
-    assert window.orchestrator.current().grok_relay_limit == 4
+    assert window.orchestrator.current().route_limit == 4
     assert len(window.composer.lanes) == 1
     window.close()
     for _ in range(30):

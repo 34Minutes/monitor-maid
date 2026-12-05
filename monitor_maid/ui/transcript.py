@@ -161,7 +161,7 @@ class Bubble(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(4)
-        label = display_actor(turn.actor, turn.kind, turn.visible_to_local, turn.metadata)
+        label = display_actor(turn.actor, turn.kind, turn.visible_to_local, turn.metadata, turn.agent)
         note = ""
         if not turn.visible_to_local:
             note = "  ·  not visible to the local model"

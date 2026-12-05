@@ -58,7 +58,7 @@ class SessionDetails(QWidget):
                 "It uses the working folder above."
             )
         run = MODE_LABELS.get(session.execution_mode, session.execution_mode)
-        forward = MODE_LABELS.get(session.grok_relay_mode, session.grok_relay_mode)
+        forward = MODE_LABELS.get(session.route_mode, session.route_mode)
         local = session.ollama_model or "(default)"
         self.body.setPlainText(
             f"{session.title}\n"
@@ -72,8 +72,8 @@ class SessionDetails(QWidget):
             f"{local}\n\n"
             f"Run\n"
             f"{run} · auto {session.auto_used}/{session.auto_limit}\n"
-            f"Forward\n"
-            f"{forward} · forward {session.grok_relay_used}/{session.grok_relay_limit}\n\n"
+            f"Hand-offs\n"
+            f"{forward} · {session.route_used}/{session.route_limit}\n\n"
             f"Opened\n"
             f"{session.created_at}\n"
             f"Updated\n"

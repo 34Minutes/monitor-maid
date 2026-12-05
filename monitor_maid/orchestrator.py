@@ -14,6 +14,7 @@ import logging
 import threading
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
@@ -44,14 +45,16 @@ from monitor_maid.grok_build import (
     save_config,
 )
 from monitor_maid.grok_build import grok_available
-from monitor_maid.claude_build import (
-    ClaudeBuildError,
-    config_path as claude_config_path,
-    load_config as load_claude_config,
-    run_prompt as run_claude_prompt,
-    save_config as save_claude_config,
+from monitor_maid.agents import BACKENDS, Agent, default_handle, valid_handle
+from monitor_maid.claude_build import RunSpec as ClaudeSpec
+from monitor_maid.claude_build import run_prompt as run_claude_prompt
+from monitor_maid.instructions import (
+    has_open_route,
+    parse_instructions,
+    parse_prompts,
+    parse_routes,
+    strip_fences,
 )
-from monitor_maid.instructions import parse_instructions, parse_prompts, parse_relays, scrub_relay
 from monitor_maid.models import (
     NO_SUBSTANTIAL,
     ApprovalRequest,
@@ -63,9 +66,16 @@ from monitor_maid.models import (
     Job,
     LLMReply,
     Session,
+    Step,
 )
 from monitor_maid.ollama_client import OllamaClient, OllamaError
-from monitor_maid.prompts import INTERACT_ASK, interact_result_prompt
+from monitor_maid.prompts import (
+    delegate_ask,
+    results_prompt,
+    return_prompt,
+    route_task_prompt,
+    routing_preamble,
+)
 from monitor_maid.policy import (
     apply_review_to_plan,
     assess_instruction,
@@ -73,7 +83,8 @@ from monitor_maid.policy import (
     escapes_cwd,
     parse_verdict,
     plan_approval,
-    plan_relay,
+    plan_route,
+    route_final,
 )
 
 log = logging.getLogger("monitor_maid.orchestrator")
@@ -101,6 +112,9 @@ class Orchestrator(QObject):
     accepting_changed = pyqtSignal(bool)
     grok_live = pyqtSignal(str)
     follow_up = pyqtSignal(str)
+    agents_changed = pyqtSignal()
+    # handle, CLI session id. Emitted when Grok or Claude reports its session.
+    agent_bound = pyqtSignal(str, str)
 
     def __init__(self, db: Database, hooks, *, cwd: str, process_log_dir):
         super().__init__()
@@ -125,21 +139,16 @@ class Orchestrator(QObject):
         self._background = True
         self._cb_ok: Callable | None = None
         self._cb_err: Callable | None = None
-        self._grok_gen = 0
-        self._retry_kinds: set[str] = set()
+        self._failed: list[Step] = []
         self._retry_session: str | None = None
+        self._chain: list[Step] = []
+        self._instr_agent = "local"
         self._instrs: list[Instruction] = []
         self._instr_i = 0
         self._instr_session: str | None = None
         self._instr_turn_id: str | None = None
         self._after_instr: Callable[[], None] | None = None
-        self._relays = []
-        self._relay_i = 0
-        self._relay_session: str | None = None
-        self._after_relays: Callable[[], None] | None = None
         self._review_text: str | None = None
-        self._interact_rounds = 0
-        self._retry_agent: dict | None = None
 
     def current(self) -> Session | None:
         if not self.session_id:
@@ -165,8 +174,8 @@ class Orchestrator(QObject):
             title=cleaned,
             execution_mode=settings.default_execution_mode,
             auto_limit=settings.default_auto_limit,
-            grok_relay_mode=settings.default_grok_relay_mode,
-            grok_relay_limit=settings.default_grok_relay_limit,
+            route_mode=settings.default_route_mode,
+            route_limit=settings.default_route_limit,
             monitor_mode=settings.monitor_default,
             ollama_model=model,
             cwd=folder,
@@ -186,14 +195,14 @@ class Orchestrator(QObject):
         session = self.db.get_session(session_id)
         self._apply_cwd(session.cwd if session else "")
         self.db.set_last_session(session_id)
-        self._retry_kinds.clear()
+        self._failed = []
         self._emit_session()
 
     def clear_session(self) -> None:
         """Leave the window with no local session selected."""
         self.session_id = None
         self.cwd = self.launch_cwd
-        self._retry_kinds.clear()
+        self._failed = []
         self._emit_session()
 
     def set_session_folder(self, folder: str) -> None:
@@ -234,17 +243,21 @@ class Orchestrator(QObject):
         self.session_changed.emit()
 
     def set_relay_mode(self, mode: str, limit: int | None = None) -> None:
+        self.set_route_mode(mode, limit)
+
+    def set_route_mode(self, mode: str, limit: int | None = None) -> None:
+        """How hand-offs between agents are approved, and N for one message."""
         session = self.current()
         if session is None:
             return
-        fields: dict = {"grok_relay_mode": mode}
+        fields: dict = {"route_mode": mode}
         if limit is not None:
-            fields["grok_relay_limit"] = max(0, int(limit))
+            fields["route_limit"] = max(0, int(limit))
         self.db.update_session(session.id, **fields)
         settings = Settings.load(self.db)
-        settings.default_grok_relay_mode = mode
+        settings.default_route_mode = mode
         if limit is not None:
-            settings.default_grok_relay_limit = max(0, int(limit))
+            settings.default_route_limit = max(0, int(limit))
         settings.save(self.db)
         self.session_changed.emit()
 
@@ -267,6 +280,11 @@ class Orchestrator(QObject):
         changed = session.ollama_model != cleaned
         if changed:
             self.db.update_session(session.id, ollama_model=cleaned)
+        local = self.db.get_agent(session.id, "local")
+        if local is not None and local.backend == "ollama" and local.model != cleaned:
+            local.model = cleaned
+            self.db.save_agent(local)
+            self.agents_changed.emit()
         settings = Settings.load(self.db)
         if settings.ollama_model != cleaned:
             settings.ollama_model = cleaned
@@ -274,19 +292,140 @@ class Orchestrator(QObject):
         if changed:
             self.session_changed.emit()
 
-    def submit_local(self, text: str) -> bool:
-        cleaned = text.strip()
-        if not cleaned or not self._can_submit():
+    # --- sending -----------------------------------------------------------
+
+    def agents(self) -> list[Agent]:
+        """Agents in the open session, oldest first."""
+        session = self.current()
+        if session is None:
+            return []
+        return self.db.list_agents(session.id)
+
+    def agent(self, handle: str) -> Agent | None:
+        session = self.current()
+        if session is None:
+            return None
+        return self.db.get_agent(session.id, handle)
+
+    def free_handle(self, backend: str, exclude: set[str] | None = None) -> str:
+        """A handle for a new agent on backend that no box is using."""
+        return default_handle(backend, set(exclude or set()))
+
+    def ensure_agent(
+        self,
+        handle: str,
+        backend: str,
+        model: str = "",
+        *,
+        external_id: str | None = None,
+        pending_id: str | None = None,
+        always_approve: bool | None = None,
+    ) -> Agent | None:
+        """Create or update one agent in the open session.
+
+        Leaving external_id or pending_id as None keeps what is stored, so
+        a box that re-sends does not forget the CLI session it is resuming.
+        """
+        session = self.current()
+        if session is None or not valid_handle(handle) or backend not in BACKENDS:
+            return None
+        existing = self.db.get_agent(session.id, handle)
+        if existing is not None and existing.backend != backend:
+            existing = None
+        agent = Agent(
+            session_id=session.id,
+            handle=handle,
+            backend=backend,
+            model=model if model or existing is None else existing.model,
+            external_id=(
+                external_id
+                if external_id is not None
+                else (existing.external_id if existing else "")
+            ),
+            pending_id=(
+                pending_id
+                if pending_id is not None
+                else (existing.pending_id if existing else "")
+            ),
+            always_approve=(
+                always_approve
+                if always_approve is not None
+                else (existing.always_approve if existing else False)
+            ),
+        )
+        saved = self.db.save_agent(agent)
+        if handle == "local" and backend == "ollama" and model and session.ollama_model != model:
+            self.db.update_session(session.id, ollama_model=model)
+        self.agents_changed.emit()
+        return saved
+
+    def send(self, handle: str, text: str) -> bool:
+        """Send the person's message to one agent."""
+        return self.send_many([(handle, text)])
+
+    def send_many(self, items: list[tuple[str, str]]) -> bool:
+        """Send several messages in order. Each agent finishes before the next starts."""
+        steps = [
+            Step(handle=handle, text=text.strip(), kind="message")
+            for handle, text in items
+            if text and text.strip()
+        ]
+        if not steps or not self._can_submit():
             return False
-        self._enqueue(Job(kind="local", local_text=cleaned))
+        session = self.current()
+        assert session is not None
+        for step in steps:
+            if self.db.get_agent(session.id, step.handle) is None:
+                self.status_message.emit(f"There is no @{step.handle} in this session.")
+                return False
+        self._enqueue(Job(kind="send", steps=steps, label=steps[0].text or ""))
         return True
 
-    def submit_grok(self, text: str) -> bool:
-        cleaned = text.strip()
-        if not cleaned or not self._can_submit():
+    def delegate(self, handle: str, worker: str = "local") -> bool:
+        """Ask a Grok or Claude agent for one task @worker can do."""
+        session = self.current()
+        if session is None:
+            self.status_message.emit("Open a local session first.")
             return False
-        self._enqueue(Job(kind="grok", grok_text=cleaned, allow_relay=False))
+        agent = self.db.get_agent(session.id, handle)
+        if agent is None or agent.stateless:
+            self.status_message.emit("Start Grok or Claude in a box first.")
+            return False
+        if agent.backend == "grok" and not grok_available():
+            self.status_message.emit(
+                "grok was not found on PATH. Install Grok Build, then try again."
+            )
+            return False
+        if self.db.get_agent(session.id, worker) is None:
+            self.status_message.emit(f"There is no @{worker} in this session.")
+            return False
+        if session.route_limit <= 0 and session.route_mode != "manual":
+            self.status_message.emit(
+                "Hop limit is 0. Raise the hop limit N to allow a hand-off."
+            )
+            return False
+        if not self._can_submit():
+            return False
+        self._enqueue(
+            Job(
+                kind="send",
+                steps=[Step(handle=handle, text=delegate_ask(worker), kind="delegate")],
+                label=f"Delegate to @{worker}",
+            )
+        )
         return True
+
+    # Older entry points. They address the default agents by handle.
+
+    def submit_local(self, text: str) -> bool:
+        return self.send("local", text)
+
+    def submit_grok(self, text: str) -> bool:
+        handle = self._first_handle("grok")
+        if handle is None:
+            handle = "grok"
+            self.ensure_agent(handle, "grok")
+        return self.send(handle, text)
 
     def submit_agent(
         self,
@@ -297,99 +436,80 @@ class Orchestrator(QObject):
         resume_id: str | None,
         new_session_id: str | None,
         always_approve: bool,
-        cwd: str,
-        lane: int,
+        cwd: str = "",
+        lane: int = -1,
+        handle: str | None = None,
     ) -> bool:
         """Send one box to Grok or Claude. The wrapper session stores the turn."""
-        cleaned = text.strip()
-        if backend not in {"grok", "claude"} or not cleaned or not self._can_submit():
+        if backend not in {"grok", "claude"} or not text.strip() or not self._can_submit():
             return False
-        self._enqueue(
-            Job(
-                kind=backend,
-                grok_text=cleaned,
-                allow_relay=False,
-                agent=backend,
-                agent_model=model,
-                agent_resume=resume_id or None,
-                agent_new_id=new_session_id or None,
-                agent_approve=always_approve,
-                agent_cwd=cwd,
-                lane=lane,
-            )
+        name = handle or self._first_handle(backend) or backend
+        self.ensure_agent(
+            name,
+            backend,
+            model,
+            external_id=resume_id or "",
+            pending_id="" if resume_id else (new_session_id or ""),
+            always_approve=always_approve,
         )
-        return True
+        return self.send(name, text)
 
     def submit_both(self, local_text: str, grok_text: str) -> bool:
-        local_clean = local_text.strip()
-        grok_clean = grok_text.strip()
-        if not local_clean and not grok_clean:
-            return False
-        if not self._can_submit():
-            return False
-        if local_clean and grok_clean:
-            self._enqueue(
-                Job(kind="both", local_text=local_clean, grok_text=grok_clean, allow_relay=False)
-            )
-        elif local_clean:
-            self._enqueue(Job(kind="local", local_text=local_clean))
-        else:
-            self._enqueue(Job(kind="grok", grok_text=grok_clean, allow_relay=False))
-        return True
+        items: list[tuple[str, str]] = []
+        if local_text.strip():
+            items.append(("local", local_text))
+        if grok_text.strip():
+            handle = self._first_handle("grok")
+            if handle is None:
+                handle = "grok"
+                self.ensure_agent(handle, "grok")
+            items.append((handle, grok_text))
+        return self.send_many(items)
 
     def submit_selection_local(self, items: list[HistoryItem], question: str) -> bool:
-        if not items or not self._can_submit():
+        if not items:
             return False
-        self._enqueue(
-            Job(kind="local", local_text=compose_selection_prompt(items, question, for_local=True))
-        )
-        return True
+        return self.send("local", compose_selection_prompt(items, question, for_local=True))
 
     def submit_selection_grok(self, items: list[HistoryItem], question: str) -> bool:
-        if not items or not self._can_submit():
+        if not items:
             return False
-        self._enqueue(
-            Job(
-                kind="grok",
-                grok_text=compose_selection_prompt(items, question),
-                allow_relay=False,
-            )
-        )
-        return True
+        handle = self._first_handle("grok")
+        if handle is None:
+            handle = "grok"
+            self.ensure_agent(handle, "grok")
+        return self.send(handle, compose_selection_prompt(items, question))
 
-    def submit_interact(self) -> bool:
-        """Ask Grok for a local task, run host commands, and return only those results.
-
-        One click may repeat that round trip until Grok sends no task, or until
-        the session's Forward N is reached. N is read again before each round.
-        """
+    def submit_interact(self, handle: str | None = None) -> bool:
+        """Delegate to Local from the first Grok agent, or the one named."""
         if self.current() is None:
             self.status_message.emit("Open a local session first.")
             return False
-        if not grok_available():
-            self.status_message.emit(
-                "grok was not found on PATH. Install Grok Build, then try again."
-            )
-            return False
-        if not self._can_submit():
-            return False
-        self._enqueue(Job(kind="interact", allow_relay=False))
-        return True
+        name = handle or self._first_handle("grok") or self._first_handle("claude")
+        if name is None:
+            if not grok_available():
+                self.status_message.emit(
+                    "grok was not found on PATH. Install Grok Build, then try again."
+                )
+                return False
+            name = "grok"
+            self.ensure_agent(name, "grok")
+        return self.delegate(name, "local")
+
+    def _first_handle(self, backend: str) -> str | None:
+        for agent in self.agents():
+            if agent.backend == backend:
+                return agent.handle
+        return None
 
     def retry_last(self) -> bool:
-        if not self._retry_kinds or not self._can_submit():
+        if not self._failed or not self._can_submit():
             return False
         if self._retry_session != self.session_id:
             return False
-        if "local" in self._retry_kinds and "grok" in self._retry_kinds:
-            kind = "both"
-        elif "local" in self._retry_kinds:
-            kind = "local"
-        else:
-            kind = "grok"
-        extra = {} if kind == "local" else dict(self._retry_agent or {})
-        self._retry_kinds.clear()
-        self._enqueue(Job(kind=f"{kind}_retry", session_id=self._retry_session, **extra))
+        steps = [replace(step, stored=True) for step in self._failed]
+        self._failed = []
+        self._enqueue(Job(kind="send", steps=steps, session_id=self._retry_session, label="Retry"))
         return True
 
     def request_summary(self) -> bool:
@@ -527,7 +647,7 @@ class Orchestrator(QObject):
     def _emit_queue(self) -> None:
         pending = []
         for job in self.queue:
-            text = job.local_text or job.grok_text or job.kind
+            text = job.label or job.kind
             pending.append(" ".join(str(text).split())[:80])
         self.queue_depth.emit(len(self.queue) + (1 if self.busy else 0))
         self.pending_changed.emit(pending)
@@ -549,33 +669,8 @@ class Orchestrator(QObject):
         try:
             if job.kind == "end":
                 self._start_end()
-            elif job.kind == "local_retry":
-                self._start_local(job.session_id or "", self._finish_job)
-            elif job.kind == "grok_retry":
-                self._start_grok(
-                    job.session_id or "",
-                    self._finish_job,
-                    allow_relay=False,
-                    reply_kind="message",
-                )
-            elif job.kind == "both_retry":
-                self._start_local(job.session_id or "", self._then_grok)
-            elif job.kind == "interact":
-                self._start_interact(job.session_id or "")
-            elif job.kind in {"grok", "claude"}:
-                self._prepare_turns(job)
-                self._start_grok(
-                    job.session_id or "",
-                    self._finish_job,
-                    allow_relay=job.allow_relay,
-                    reply_kind=job.reply_kind,
-                )
-            elif job.kind == "local":
-                self._prepare_turns(job)
-                self._start_local(job.session_id or "", self._finish_job)
-            elif job.kind == "both":
-                self._prepare_turns(job)
-                self._start_local(job.session_id or "", self._then_grok)
+            elif job.kind == "send":
+                self._start_steps(job)
             elif job.kind == "make_summary":
                 self._start_manual_summary(job.session_id or "")
             elif job.kind == "make_prompt":
@@ -590,43 +685,12 @@ class Orchestrator(QObject):
             self._notice(job.session_id, "The app failed while starting that message.")
             self._finish_job()
 
-    def _prepare_turns(self, job: Job) -> None:
-        sid = job.session_id
-        if not sid:
-            return
-        if job.local_text:
-            self.db.add_turn(
-                sid,
-                actor="user",
-                kind="message",
-                content=job.local_text,
-                visible_to_local=True,
-                metadata={"channel": "local"},
-            )
-        if job.grok_text:
-            channel = job.agent if job.agent in {"grok", "claude"} else "grok"
-            metadata: dict = {"channel": channel}
-            if job.agent_model:
-                metadata["model"] = job.agent_model
-            self.db.add_turn(
-                sid,
-                actor="user",
-                kind="message",
-                content=job.grok_text,
-                visible_to_local=False,
-                metadata=metadata,
-            )
-        self.transcript_changed.emit()
-        self.sessions_changed.emit()
-
     def _finish_job(self) -> None:
         job = self._job
         self._job = None
         self._instrs = []
         self._after_instr = None
-        self._relays = []
-        self._after_relays = None
-        self._grok_gen += 1
+        self._chain = []
         self.busy = False
         self.busy_changed.emit(False)
         self.shutdown_active.emit(False)
@@ -637,159 +701,397 @@ class Orchestrator(QObject):
         if callback:
             callback()
 
-    def _then_grok(self) -> None:
-        sid = self._job.session_id if self._job else None
-        if not sid:
+    # --- steps -------------------------------------------------------------
+
+    def _start_steps(self, job: Job) -> None:
+        sid = job.session_id or ""
+        if self.db.get_session(sid) is None:
             self._finish_job()
             return
-        self._start_grok(sid, self._finish_job, allow_relay=False, reply_kind="message")
+        # The hop budget belongs to one message from the person.
+        self.db.update_session(sid, route_used=0)
+        self.session_changed.emit()
+        self._chain = list(job.steps)
+        self._next_step()
 
-    # --- model calls -------------------------------------------------------
+    def _next_step(self) -> None:
+        if not self._chain:
+            self._finish_job()
+            return
+        step = self._chain.pop(0)
+        if step.kind in {"route", "return", "results"}:
+            self._gate(step)
+            return
+        self._run_step(step)
 
-    def _start_local(self, sid: str, on_complete: Callable[[], None]) -> None:
+    def _stop_chain(self, sid: str, text: str) -> None:
+        self._chain = []
+        self._notice(sid, text)
+        self._finish_job()
+
+    def _gate(self, step: Step) -> None:
+        """Every model-to-model delivery is a hop. Ask, run, or stop by the route mode."""
+        sid = self._job.session_id if self._job else ""
+        session = self.db.get_session(sid or "")
+        if session is None:
+            self._finish_job()
+            return
+        plan = plan_route(session.route_mode, session.route_used, session.route_limit)
+        if plan == "stop":
+            self._stop_chain(
+                sid,
+                f"Stopped after {session.route_used} hand-offs. "
+                f"@{step.source or 'host'} → @{step.handle} was not sent.",
+            )
+            return
+        if plan == "auto":
+            self._take_hop(sid, step)
+            return
+        warnings = []
+        if session.route_mode == "auto_n":
+            warnings.append(
+                f"{session.route_used} of {session.route_limit} automatic hand-offs are used."
+            )
+        preview = step.text if step.text else step.report
+        self.hooks.open_forward(
+            ForwardRequest(
+                text=preview or "",
+                partial=False,
+                warnings=warnings,
+                source=step.source,
+                target=step.handle,
+                kind=step.kind,
+            ),
+            lambda accepted, sid=sid, step=step: (
+                self._take_hop(sid, step)
+                if accepted
+                else self._stop_chain(
+                    sid,
+                    f"@{step.source or 'host'} → @{step.handle} was not sent. "
+                    "The rest of this hand-off chain was stopped.",
+                )
+            ),
+        )
+
+    def _take_hop(self, sid: str, step: Step) -> None:
+        session = self.db.get_session(sid)
+        if session is None:
+            self._finish_job()
+            return
+        used = session.route_used + 1
+        self.db.update_session(sid, route_used=used)
+        self.session_changed.emit()
+        step.final = route_final(session.route_mode, used, session.route_limit)
+        self._run_step(step)
+
+    def _run_step(self, step: Step) -> None:
+        sid = self._job.session_id if self._job else ""
+        agent = self.db.get_agent(sid or "", step.handle)
+        if not sid or agent is None:
+            self._notice(sid, f"There is no @{step.handle} in this session.")
+            self._next_step()
+            return
+        if agent.backend == "grok" and not grok_available():
+            self._notice(sid, "grok was not found on PATH. Install Grok Build, then try again.")
+            self._next_step()
+            return
+        if step.commands_before is None:
+            step.commands_before = frozenset(r.id for r in self.db.list_commands(sid))
+        prompt = self._delivery_text(sid, agent, step)
+        if not step.stored:
+            self._store_delivery(sid, agent, step, prompt)
+            step.stored = True
+        if agent.stateless:
+            self._call_stateless(sid, agent, step)
+        else:
+            self._call_session_agent(sid, agent, step, prompt or "")
+
+    def _delivery_text(self, sid: str, agent: Agent, step: Step) -> str | None:
+        """What this agent is sent. A stateless agent reads results from its own turns."""
+        if step.kind == "results":
+            if agent.stateless:
+                return None
+            return results_prompt(step.report, final=step.final)
+        if step.kind == "return":
+            return return_prompt(step.source, step.text or "", step.report, final=step.final)
+        if step.kind == "route":
+            return route_task_prompt(
+                step.source, step.text or "", receiver_knows=not agent.stateless
+            )
+        return step.text
+
+    def _store_delivery(self, sid: str, agent: Agent, step: Step, prompt: str | None) -> None:
+        if prompt is None:
+            return
+        if step.kind == "message":
+            metadata: dict = {"channel": agent.handle}
+            if agent.model:
+                metadata["model"] = agent.model
+            self.db.add_turn(sid, actor="user", kind="message", content=prompt,
+                             metadata=metadata, agent=agent.handle)
+        elif step.kind == "delegate":
+            self.db.add_turn(sid, actor="user", kind="message", content=prompt,
+                             metadata={"channel": agent.handle, "delegate": True},
+                             agent=agent.handle)
+        elif step.kind == "results":
+            self.db.add_turn(sid, actor="system", kind="host_report", content=prompt,
+                             agent=agent.handle)
+        else:
+            self.db.add_turn(
+                sid,
+                actor="user",
+                kind="relay",
+                content=prompt,
+                metadata={
+                    "from": step.source,
+                    "to": agent.handle,
+                    "relay": True,
+                    "return": step.kind == "return",
+                },
+                agent=agent.handle,
+            )
+        self.transcript_changed.emit()
+        self.sessions_changed.emit()
+
+    def _call_stateless(self, sid: str, agent: Agent, step: Step) -> None:
         settings = Settings.load(self.db)
         session = self.db.get_session(sid)
-        model = (session.ollama_model if session and session.ollama_model else settings.ollama_model)
-        messages = build_local_messages(self.db.list_turns(sid), cwd=self.cwd)
+        model = agent.model or (session.ollama_model if session else "") or settings.ollama_model
+        messages = build_local_messages(self.db.list_turns(sid), cwd=self.cwd, agent=agent.handle)
         client = OllamaClient(settings.ollama_url)
         timeout = settings.ollama_timeout
-        self.status_message.emit(f"Waiting for the local model ({model})…")
+        who = "the local model" if agent.handle == "local" else f"@{agent.handle}"
+        self.status_message.emit(f"Waiting for {who} ({model})…")
 
         def work() -> LLMReply:
             return client.chat(model, messages, timeout)
 
         def ok(reply: LLMReply) -> None:
-            self._retry_kinds.discard("local")
-            turn = self._add_model_reply(sid, reply.text, "local_llm")
-            self._begin_instructions(sid, turn.id, reply.text, on_complete)
+            self._on_reply(sid, agent, step, reply.text, reply.text)
 
         def err(exc: Exception) -> None:
-            self._retry_kinds.add("local")
-            self._retry_session = sid
-            self._notice(sid, _ollama_message(exc, settings.ollama_url, model))
-            on_complete()
+            self._step_failed(sid, step, _ollama_message(exc, settings.ollama_url, model))
 
         self._run(work, ok, err)
 
-    def _start_grok(
-        self,
-        sid: str,
-        on_complete: Callable[[], None],
-        *,
-        allow_relay: bool,
-        reply_kind: str,
-        gen: int | None = None,
-        prompt: str | None = None,
-        offer_followup: bool = True,
-    ) -> None:
-        if gen is None:
-            self._grok_gen += 1
-            gen = self._grok_gen
-        if gen != self._grok_gen:
-            return
-        self._capture_retry_agent()
-        text = prompt if prompt is not None else self._latest_grok_prompt(sid)
-        if not text.strip():
-            self._notice(sid, "There was no prompt to send to Grok Build.")
-            on_complete()
-            return
-        # The Grok Build session already holds earlier turns. Send only the
-        # new prompt, then resume that session id on the next Ask Grok.
-        self._run_grok(
-            text,
-            bind=True,
-            on_ok=lambda result: self._apply_grok_reply(
-                sid,
-                result,
-                gen=gen,
-                allow_relay=allow_relay,
-                reply_kind=reply_kind,
-                offer_followup=offer_followup,
-                on_complete=on_complete,
-            ),
-            on_err=lambda exc: self._grok_failed(sid, exc, gen, on_complete),
+    def _call_session_agent(self, sid: str, agent: Agent, step: Step, text: str) -> None:
+        prompt = self._session_prompt(sid, agent, step, text)
+        session = self.db.get_session(sid)
+        cwd = ((session.cwd if session else "") or self.cwd).strip()
+        resume = agent.external_id or None
+        new_id = None if resume else (agent.pending_id or None)
+        model = agent.model.strip() or None
+        if agent.backend == "claude":
+            spec = ClaudeSpec(
+                cwd=cwd,
+                prompt=prompt,
+                resume_id=resume,
+                new_session_id=new_id,
+                model=model,
+                always_approve=agent.always_approve,
+            )
+            runner = run_claude_prompt
+        else:
+            spec = RunSpec(
+                cwd=cwd,
+                prompt=prompt,
+                resume_id=resume,
+                new_session_id=new_id,
+                model=model,
+                always_approve=agent.always_approve,
+                output_format="streaming-json",
+            )
+            runner = run_prompt
+        label = BACKENDS[agent.backend].label
+        self.status_message.emit(f"{label} (@{agent.handle}) is running…")
+        self._stream_ticket += 1
+        ticket = self._stream_ticket
+
+        def on_update(snapshot: str) -> None:
+            self._bridge.grok_chunk.emit(ticket, snapshot)
+
+        def work():
+            return runner(spec, on_update)
+
+        def ok(result) -> None:
+            if result.session_id:
+                self._bind_agent(sid, agent, result.session_id)
+            shown = result.display or result.text
+            if result.refused:
+                self.db.add_turn(
+                    sid,
+                    actor=agent.actor,
+                    kind="refusal",
+                    content=shown or f"{label} refused the request.",
+                    agent=agent.handle,
+                )
+                self.transcript_changed.emit()
+                self._stop_chain(sid, f"@{agent.handle} refused the request. Nothing was forwarded.")
+                return
+            if step.kind in {"message", "delegate"} and result.session_id:
+                self.follow_up.emit(result.session_id)
+            self._on_reply(sid, agent, step, result.text or shown, shown)
+
+        def err(exc: Exception) -> None:
+            session_id = getattr(exc, "session_id", None)
+            if session_id:
+                self._bind_agent(sid, agent, str(session_id))
+            partial = getattr(exc, "text", "") or ""
+            if partial.strip():
+                self.db.add_turn(sid, actor=agent.actor, kind="message",
+                                 content=partial, agent=agent.handle)
+            self._step_failed(sid, step, f"{label} (@{agent.handle}) request failed: {exc}")
+
+        self._run(work, ok, err)
+
+    def _session_prompt(self, sid: str, agent: Agent, step: Step, text: str) -> str:
+        """Add the routing note on a new CLI session, and host results it has not seen."""
+        parts: list[str] = []
+        if not agent.external_id:
+            others = [
+                other.label()
+                for other in self.db.list_agents(sid)
+                if other.handle != agent.handle
+            ]
+            parts.append(routing_preamble(agent.handle, others))
+        if step.kind == "message":
+            unseen = self._unseen_results(sid, agent.handle)
+            if unseen:
+                parts.append(
+                    "Host results from your earlier commands:\n\n" + unseen + "\n\n---\n\n"
+                )
+        parts.append(text)
+        return "".join(parts)
+
+    def _unseen_results(self, sid: str, handle: str) -> str:
+        """Command results stored for handle since the last thing it was sent."""
+        pending: list[str] = []
+        turns = self.db.list_turns(sid)
+        # The newest turn is the delivery just stored, so skip it.
+        for turn in reversed(turns[:-1]):
+            if turn.agent != handle:
+                continue
+            if turn.actor == "user" or turn.kind == "host_report":
+                break
+            if turn.kind == "command_result":
+                pending.append(turn.content)
+        pending.reverse()
+        return _clip_report("\n\n".join(pending)) if pending else ""
+
+    def _bind_agent(self, sid: str, agent: Agent, session_id: str) -> None:
+        current = self.db.get_agent(sid, agent.handle) or agent
+        if current.external_id != session_id or current.pending_id:
+            current.external_id = session_id
+            current.pending_id = ""
+            self.db.save_agent(current)
+        agent.external_id = session_id
+        agent.pending_id = ""
+        if agent.backend == "grok":
+            self._remember_grok(session_id, agent)
+        self.agent_bound.emit(agent.handle, session_id)
+        self.status_message.emit(f"{BACKENDS[agent.backend].label} session {session_id}")
+
+    def _step_failed(self, sid: str, step: Step, message: str) -> None:
+        """Keep the failed delivery for Retry, then carry on with other steps."""
+        self._failed.append(step)
+        self._retry_session = sid
+        self._notice(sid, message)
+        # Work that depended on this agent's outcome cannot continue.
+        self._chain = [s for s in self._chain if s.kind == "message"]
+        self._next_step()
+
+    def _on_reply(self, sid: str, agent: Agent, step: Step, text: str, shown: str) -> None:
+        self._failed = [s for s in self._failed if s.handle != agent.handle]
+        turn = self._add_model_reply(sid, shown, agent)
+        before = {r.id for r in self.db.list_commands(sid)}
+        found = parse_instructions(text, explicit_only=not agent.stateless)
+        self._begin_instructions(
+            sid,
+            turn.id,
+            found,
+            lambda: self._after_reply(sid, agent, step, text, before),
+            agent=agent.handle,
         )
 
-    def _apply_grok_reply(
+    def _after_reply(
         self,
         sid: str,
-        result: RunResult,
-        *,
-        gen: int,
-        allow_relay: bool,
-        reply_kind: str,
-        offer_followup: bool,
-        on_complete: Callable[[], None],
+        agent: Agent,
+        step: Step,
+        text: str,
+        before: set[str],
     ) -> None:
-        if gen != self._grok_gen:
+        """Decide what follows one reply: host results, routes, or the outcome to the sender."""
+        if self.db.get_session(sid) is None:
+            self._finish_job()
             return
-        self._retry_kinds.discard("grok")
-        if result.session_id and self._retry_agent:
-            self._retry_agent["agent_resume"] = result.session_id
-            self._retry_agent["agent_new_id"] = None
-        shown = result.display or result.text
-        if result.refused:
-            self.db.add_turn(
-                sid,
-                actor=self._agent_backend(),
-                kind="refusal",
-                content=shown or f"{self._agent_label()} refused the request.",
-                visible_to_local=False,
+        records = [r for r in self.db.list_commands(sid) if r.id not in before]
+        ran = [r for r in records if r.status in {"done", "failed", "timeout"}]
+        if ran and not step.final:
+            self._chain.insert(
+                0,
+                Step(
+                    handle=agent.handle,
+                    text=None,
+                    kind="results",
+                    source="host",
+                    report=_command_report(records),
+                    reply_chain=step.reply_chain,
+                    commands_before=step.commands_before,
+                ),
             )
-            self.transcript_changed.emit()
-            self.status_message.emit(
-                f"{self._agent_label()} refused the request. Nothing was forwarded."
+            self._next_step()
+            return
+        follow: list[Step] = []
+        returns_here = False
+        if not step.final:
+            known = {a.handle for a in self.db.list_agents(sid)}
+            for route in parse_routes(text):
+                if route.target == agent.handle:
+                    continue
+                if route.target not in known:
+                    self._notice(sid, f"@{agent.handle} addressed @{route.target}, which is not in this session.")
+                    continue
+                follow.append(
+                    Step(
+                        handle=route.target,
+                        text=route.text,
+                        kind="route",
+                        source=agent.handle,
+                        reply_chain=((agent.handle,) + step.reply_chain) if route.reply else (),
+                    )
+                )
+                returns_here = returns_here or route.reply
+            if has_open_route(text):
+                self._notice(sid, f"@{agent.handle} opened a maid-to fence and did not close it. It was not sent.")
+        if not returns_here and step.reply_chain:
+            done = [
+                r for r in self.db.list_commands(sid)
+                if r.id not in (step.commands_before or frozenset())
+            ]
+            follow.append(
+                Step(
+                    handle=step.reply_chain[0],
+                    text=_clip_report(strip_fences(text)),
+                    kind="return",
+                    source=agent.handle,
+                    report=_command_report(done),
+                    reply_chain=step.reply_chain[1:],
+                )
             )
-            on_complete()
-            return
-        self._add_model_reply(sid, shown, self._agent_backend(), unmarked_kind=reply_kind)
-        label = self._agent_label()
-        if result.session_id:
-            self.status_message.emit(f"{label} session {result.session_id}")
-        else:
-            self.status_message.emit(
-                f"{label} finished without a session id. Use streaming output to capture one."
-            )
-        if offer_followup and result.session_id:
-            self.follow_up.emit(result.session_id)
-        if not allow_relay:
-            on_complete()
-            return
-        blocks = [block for block in parse_relays(result.text or shown) if scrub_relay(block.text)]
-        if not blocks:
-            on_complete()
-            return
-        self._relays = blocks
-        self._relay_i = 0
-        self._relay_session = sid
-        self._after_relays = on_complete
-        self._next_relay()
-
-    def _grok_failed(
-        self,
-        sid: str,
-        exc: Exception,
-        gen: int,
-        on_complete: Callable[[], None],
-    ) -> None:
-        if gen != self._grok_gen:
-            return
-        self._retry_kinds.add("grok")
-        self._retry_session = sid
-        partial = getattr(exc, "text", "") or ""
-        if partial.strip():
-            self._add_model_reply(sid, partial, "grok")
-        self._notice(sid, f"{self._agent_label()} request failed: {exc}")
-        on_complete()
+        self._chain[0:0] = follow
+        self._next_step()
 
     def _begin_instructions(
         self,
         sid: str,
         turn_id: str,
-        text: str,
+        found: list[Instruction],
         on_complete: Callable[[], None],
+        *,
+        agent: str = "local",
     ) -> None:
-        found = parse_instructions(text)
+        self._instr_agent = agent
         self._instrs = found
         self._instr_i = 0
         self._instr_session = sid
@@ -1019,7 +1321,8 @@ class Orchestrator(QObject):
             actor="system",
             kind="command_result",
             content="\n".join(lines),
-            visible_to_local=True,
+            metadata={"requested_by": self._instr_agent},
+            agent=self._instr_agent,
         )
         self.transcript_changed.emit()
         log.info("command %s %s %s", decision, status, instruction.op)
@@ -1102,186 +1405,6 @@ class Orchestrator(QObject):
             )
         return instruction
 
-    # --- interact ----------------------------------------------------------
-
-    def _start_interact(self, sid: str) -> None:
-        self._interact_rounds = 0
-        limit = self._interact_limit(sid)
-        if limit <= 0:
-            self.status_message.emit(
-                "Interact limit is 0. Raise Forward N to allow a round trip."
-            )
-            self._finish_job()
-            return
-        self._interact_prompt(sid, INTERACT_ASK, deliver_only=False)
-
-    def _interact_limit(self, sid: str) -> int:
-        session = self.db.get_session(sid)
-        if session is None:
-            return 0
-        return max(0, int(session.grok_relay_limit))
-
-    def _interact_prompt(self, sid: str, prompt: str, *, deliver_only: bool) -> None:
-        limit = self._interact_limit(sid)
-        if deliver_only:
-            self.status_message.emit(
-                f"Sending command results to Grok ({self._interact_rounds}/{limit})…"
-            )
-        else:
-            self.status_message.emit(
-                f"Asking Grok for a local task ({self._interact_rounds + 1}/{limit})…"
-            )
-        self.db.add_turn(
-            sid,
-            actor="user",
-            kind="message",
-            content=prompt,
-            visible_to_local=False,
-            metadata={"channel": "grok", "interact": True},
-        )
-        self.transcript_changed.emit()
-        before = {turn.id for turn in self.db.list_turns(sid)}
-
-        def done() -> None:
-            reply = self._newest_actor_text(sid, before, "grok")
-            if reply is None:
-                self.status_message.emit("Interact stopped because Grok did not reply.")
-                self._finish_job()
-                return
-            if deliver_only:
-                self.status_message.emit("Command results were sent to Grok. Interact finished.")
-                self._finish_job()
-                return
-            task = _closed_relay(reply)
-            if not task:
-                self.status_message.emit("Grok has no further task for the local model.")
-                self._finish_job()
-                return
-            limit_now = self._interact_limit(sid)
-            if self._interact_rounds >= limit_now:
-                self.status_message.emit(
-                    f"Interact stopped after {self._interact_rounds} round trips. "
-                    "Grok's next task was not sent."
-                )
-                self._finish_job()
-                return
-            self._interact_rounds += 1
-            self._interact_run_local(sid, task)
-
-        self._start_grok(
-            sid,
-            done,
-            allow_relay=False,
-            reply_kind="message",
-            prompt=prompt,
-            offer_followup=False,
-        )
-
-    def _interact_run_local(self, sid: str, task: str) -> None:
-        limit = self._interact_limit(sid)
-        self.status_message.emit(
-            f"Local model is working on Grok's task ({self._interact_rounds}/{limit})…"
-        )
-        self.db.add_turn(
-            sid,
-            actor="user",
-            kind="relay",
-            content=task,
-            visible_to_local=True,
-            metadata={"channel": "local", "relay": True, "interact": True},
-        )
-        self.transcript_changed.emit()
-        before_commands = {record.id for record in self.db.list_commands(sid)}
-        before_turns = {turn.id for turn in self.db.list_turns(sid)}
-
-        def done() -> None:
-            replied = self._newest_actor_text(sid, before_turns, "local_llm") is not None
-            if not replied:
-                self.status_message.emit("The local model did not reply. Interact stopped.")
-                self._finish_job()
-                return
-            records = [
-                record
-                for record in self.db.list_commands(sid)
-                if record.id not in before_commands
-            ]
-            report = _command_report(records)
-            limit_now = self._interact_limit(sid)
-            final = self._interact_rounds >= limit_now
-            self._interact_prompt(
-                sid,
-                interact_result_prompt(report, final=final),
-                deliver_only=final,
-            )
-
-        self._start_local(sid, done)
-
-    def _newest_actor_text(self, sid: str, before_ids: set[str], actor: str) -> str | None:
-        for turn in reversed(self.db.list_turns(sid)):
-            if turn.id in before_ids:
-                continue
-            if turn.actor == actor:
-                return turn.content
-        return None
-
-    # --- relays ------------------------------------------------------------
-
-    def _next_relay(self) -> None:
-        if self._relay_i >= len(self._relays):
-            callback = self._after_relays or self._finish_job
-            self._relays = []
-            self._after_relays = None
-            callback()
-            return
-        block = self._relays[self._relay_i]
-        self._relay_i += 1
-        text = scrub_relay(block.text)
-        sid = self._relay_session or ""
-        if not text:
-            self._next_relay()
-            return
-        session = self.db.get_session(sid)
-        if session is None:
-            self._next_relay()
-            return
-        decision = plan_relay(
-            session.grok_relay_mode,
-            session.grok_relay_used,
-            session.grok_relay_limit,
-            partial=block.partial,
-        )
-        if decision == "auto":
-            self.db.update_session(sid, grok_relay_used=session.grok_relay_used + 1)
-            self.session_changed.emit()
-            self._inject_relay(sid, text)
-            return
-        warnings = []
-        if block.partial:
-            warnings.append("This suggestion was not closed with a fence. It will not be sent automatically.")
-        self.hooks.open_forward(
-            ForwardRequest(text=text, partial=block.partial, warnings=warnings),
-            lambda accepted, sid=sid, text=text: self._on_forward(sid, text, accepted),
-        )
-
-    def _on_forward(self, sid: str, text: str, accepted: bool) -> None:
-        if not accepted:
-            self._notice(sid, "A suggested follow-up was not sent to the local model.")
-            self._next_relay()
-            return
-        self._inject_relay(sid, text)
-
-    def _inject_relay(self, sid: str, text: str) -> None:
-        self.db.add_turn(
-            sid,
-            actor="user",
-            kind="relay",
-            content=text,
-            visible_to_local=True,
-            metadata={"channel": "local", "relay": True},
-        )
-        self.transcript_changed.emit()
-        self._start_local(sid, self._next_relay)
-
     def _request_note(self, kind: str) -> bool:
         if not self.accepting:
             self.status_message.emit("The session is ending. Nothing was stored.")
@@ -1323,7 +1446,7 @@ class Orchestrator(QObject):
             else:
                 self.status_message.emit("This session is too short to make a prompt from.")
             return True
-        job = Job(kind=job_kind, session_id=session.id, local_text=preview)
+        job = Job(kind=job_kind, session_id=session.id, label=preview)
         self._enqueue(job)
         if self._job is not job:
             self.status_message.emit(f"{label} queued. This session stays open.")
@@ -1398,28 +1521,32 @@ class Orchestrator(QObject):
         self,
         sid: str,
         text: str,
-        author: str,
+        author: "Agent | str",
         *,
         unmarked_kind: str = "message",
     ):
         """Store a model reply. A prompt record is written only for a closed prompt fence."""
+        if isinstance(author, Agent):
+            actor, handle = author.actor, author.handle
+        else:
+            actor = author if author in {"grok", "claude"} else "local_llm"
+            handle = {"grok": "grok", "claude": "claude"}.get(actor, "local")
         bodies = parse_prompts(text)
-        stored_author = author if author in {"grok", "claude"} else "local_llm"
         turn = self.db.add_turn(
             sid,
-            actor=stored_author,
+            actor=actor,
             kind="prompt" if bodies else unmarked_kind,
             content=text,
-            visible_to_local=stored_author == "local_llm",
+            agent=handle,
         )
         for body in bodies:
-            self.db.add_prompt(sid, normalise_prompt(body), author=stored_author)
+            self.db.add_prompt(sid, normalise_prompt(body), author=actor)
         self.transcript_changed.emit()
         if bodies:
             self.status_message.emit(
                 "Prompt stored." if len(bodies) == 1 else f"{len(bodies)} prompts stored."
             )
-            log.info("stored %s prompt(s) for %s by %s", len(bodies), sid, stored_author)
+            log.info("stored %s prompt(s) for %s by %s", len(bodies), sid, actor)
         return turn
 
     def _start_manual_summary(self, sid: str) -> None:
@@ -1619,60 +1746,8 @@ class Orchestrator(QObject):
     def grok_config_file(self):
         return config_path(self.db.path)
 
-    def _latest_grok_prompt(self, sid: str) -> str:
-        for turn in reversed(self.db.list_turns(sid)):
-            if turn.actor == "user" and not turn.visible_to_local:
-                return turn.content
-        return ""
-
-    def _agent_backend(self) -> str:
-        job = self._job
-        if job and job.agent == "claude":
-            return "claude"
-        return "grok"
-
-    def _agent_label(self) -> str:
-        return "Claude" if self._agent_backend() == "claude" else "Grok Build"
-
-    def _capture_retry_agent(self) -> None:
-        job = self._job
-        if job is None or job.agent not in {"grok", "claude"}:
-            return
-        self._retry_agent = {
-            "agent": job.agent,
-            "agent_model": job.agent_model,
-            "agent_resume": job.agent_resume,
-            "agent_new_id": job.agent_new_id,
-            "agent_approve": job.agent_approve,
-            "agent_cwd": job.agent_cwd,
-            "lane": job.lane,
-        }
-
-    def _spec_for(self, prompt: str, *, bind: bool) -> RunSpec:
-        job = self._job
-        if job and job.agent in {"grok", "claude"}:
-            resume = job.agent_resume if bind and job.agent_resume else None
-            new_id = None if resume else (job.agent_new_id if bind else None)
-            if job.agent == "claude":
-                from monitor_maid.claude_build import RunSpec as ClaudeSpec
-
-                return ClaudeSpec(
-                    cwd=(job.agent_cwd or self.cwd).strip(),
-                    prompt=prompt,
-                    resume_id=resume,
-                    new_session_id=new_id,
-                    model=job.agent_model.strip() or None,
-                    always_approve=job.agent_approve,
-                )
-            return RunSpec(
-                cwd=(job.agent_cwd or self.cwd).strip(),
-                prompt=prompt,
-                resume_id=resume,
-                new_session_id=new_id,
-                model=job.agent_model.strip() or None,
-                always_approve=job.agent_approve,
-                output_format="streaming-json",
-            )
+    def _grok_config_spec(self, prompt: str, *, bind: bool) -> RunSpec:
+        """A Grok run from the stored Grok settings, for review and Create prompt."""
         config = load_config(self.grok_config_file())
         cwd = config.cwd.strip() or self.cwd
         resume = None
@@ -1681,12 +1756,7 @@ class Orchestrator(QObject):
             resume = config.session_id
         elif bind and config.pending_session_id:
             new_id = config.pending_session_id
-        try:
-            extra = parse_extra_flags(config.extra_flags) if bind else []
-        except GrokBuildError:
-            extra = []
-            if bind:
-                raise
+        extra = parse_extra_flags(config.extra_flags) if bind else []
         return RunSpec(
             cwd=cwd,
             prompt=prompt,
@@ -1698,88 +1768,63 @@ class Orchestrator(QObject):
             extra_args=extra,
         )
 
-    def _remember_session(self, session_id: str) -> None:
-        job = self._job
-        if job and job.agent == "claude":
-            path = claude_config_path(self.db.path)
-            config = load_claude_config(path)
-            config.session_id = session_id
-            config.bound = True
-            config.pending_session_id = ""
-            if job.agent_cwd:
-                config.cwd = job.agent_cwd
-            if job.agent_model:
-                config.model = job.agent_model
-            config.always_approve = job.agent_approve
-            save_claude_config(config, path)
-            return
+    def _remember_grok(self, session_id: str, agent: Agent | None = None) -> None:
+        """Keep grok-build.json on the newest Grok session, for Create prompt and a later launch."""
         path = self.grok_config_file()
         config = load_config(path)
         config.session_id = session_id
         config.bound = True
         config.pending_session_id = ""
-        if job and job.agent == "grok":
-            if job.agent_cwd:
-                config.cwd = job.agent_cwd
-            if job.agent_model:
-                config.model = job.agent_model
-            config.always_approve = job.agent_approve
+        if agent is not None:
+            session = self.db.get_session(agent.session_id)
+            config.cwd = (session.cwd if session else "") or config.cwd or self.cwd
+            if agent.model:
+                config.model = agent.model
+            config.always_approve = agent.always_approve
         elif not config.cwd:
             config.cwd = self.cwd
         save_config(config, path)
 
     def _note_grok_session(self, sid: str) -> None:
-        config = load_config(self.grok_config_file())
-        if not config.bound or not config.session_id:
-            return
-        self.db.add_turn(
-            sid,
-            actor="system",
-            kind="message",
-            content=f"Grok Build session: {config.session_id}",
-            visible_to_local=True,
-        )
-        claude = load_claude_config(claude_config_path(self.db.path))
-        if claude.bound and claude.session_id:
+        """Write each CLI session id into the transcript, so it can be resumed by hand."""
+        for agent in self.db.list_agents(sid):
+            if agent.stateless or not agent.external_id:
+                continue
+            label = BACKENDS[agent.backend].label
             self.db.add_turn(
                 sid,
                 actor="system",
                 kind="message",
-                content=f"Claude session: {claude.session_id}",
-                visible_to_local=True,
+                content=f"{label} session (@{agent.handle}): {agent.external_id}",
+                agent="",
             )
 
     def _run_grok(self, prompt: str, *, bind: bool, on_ok, on_err) -> None:
+        """One Grok run from the stored settings. Agents use _call_session_agent."""
         try:
-            spec = self._spec_for(prompt, bind=bind)
-        except (GrokBuildError, ClaudeBuildError) as exc:
+            spec = self._grok_config_spec(prompt, bind=bind)
+        except GrokBuildError as exc:
             on_err(exc)
             return
         self._stream_ticket += 1
         ticket = self._stream_ticket
-        claude = self._agent_backend() == "claude"
-        self.status_message.emit("Claude is running…" if claude else "Grok Build is running…")
+        self.status_message.emit("Grok Build is running…")
 
         def on_update(snapshot: str) -> None:
             self._bridge.grok_chunk.emit(ticket, snapshot)
 
-        def work() -> RunResult:
-            if claude:
-                return run_claude_prompt(spec, on_update)
-            return run_prompt(spec, on_update)
-
         def ok(result: RunResult) -> None:
             if bind and result.session_id:
-                self._remember_session(result.session_id)
+                self._remember_grok(result.session_id)
             on_ok(result)
 
         def err(exc: Exception) -> None:
             session_id = getattr(exc, "session_id", None)
             if bind and session_id:
-                self._remember_session(str(session_id))
+                self._remember_grok(str(session_id))
             on_err(exc)
 
-        self._run(work, ok, err)
+        self._run(lambda: run_prompt(spec, on_update), ok, err)
 
     def _on_grok_chunk(self, ticket: int, snapshot: str) -> None:
         if ticket != self._stream_ticket or not snapshot:
@@ -1857,17 +1902,6 @@ class Orchestrator(QObject):
         )
         self.transcript_changed.emit()
         self.status_message.emit(text.split("\n", 1)[0][:180])
-
-
-def _closed_relay(text: str) -> str:
-    """First closed maid-to-local fence. An unclosed fence is not a task."""
-    for block in parse_relays(text):
-        if block.partial:
-            continue
-        cleaned = scrub_relay(block.text)
-        if cleaned:
-            return cleaned
-    return ""
 
 
 def _command_report(records: list[CommandRecord]) -> str:

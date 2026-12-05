@@ -30,8 +30,9 @@ class Settings:
     xai_timeout: int = 120
     default_execution_mode: str = "manual"
     default_auto_limit: int = 4
-    default_grok_relay_mode: str = "manual"
-    default_grok_relay_limit: int = 4
+    # How hops between agents are approved, and how many one message may use.
+    default_route_mode: str = "auto_n"
+    default_route_limit: int = 4
     command_timeout: int = 30
     summary_timeout: int = 90
     context_budget: int = 60_000
@@ -62,8 +63,18 @@ class Settings:
             xai_timeout=max(10, integer("xai_timeout", 120)),
             default_execution_mode=db.get_setting("default_execution_mode", "manual") or "manual",
             default_auto_limit=max(0, integer("default_auto_limit", 4)),
-            default_grok_relay_mode=db.get_setting("default_grok_relay_mode", "manual") or "manual",
-            default_grok_relay_limit=max(0, integer("default_grok_relay_limit", 4)),
+            default_route_mode=(
+                db.get_setting("default_route_mode", "")
+                or db.get_setting("default_grok_relay_mode", "")
+                or "auto_n"
+            ),
+            default_route_limit=max(
+                0,
+                integer(
+                    "default_route_limit",
+                    integer("default_grok_relay_limit", 4),
+                ),
+            ),
             command_timeout=max(1, integer("command_timeout", 30)),
             summary_timeout=max(5, integer("summary_timeout", 90)),
             context_budget=max(2000, integer("context_budget", 60_000)),
@@ -83,8 +94,8 @@ class Settings:
             "xai_timeout": str(self.xai_timeout),
             "default_execution_mode": self.default_execution_mode,
             "default_auto_limit": str(self.default_auto_limit),
-            "default_grok_relay_mode": self.default_grok_relay_mode,
-            "default_grok_relay_limit": str(self.default_grok_relay_limit),
+            "default_route_mode": self.default_route_mode,
+            "default_route_limit": str(self.default_route_limit),
             "command_timeout": str(self.command_timeout),
             "summary_timeout": str(self.summary_timeout),
             "context_budget": str(self.context_budget),

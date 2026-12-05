@@ -29,6 +29,7 @@ def local_system_prompt(cwd: str | None = None) -> str:
         "or a raw disk.\n"
         "- Do not start interactive programs (editors, pagers, bare REPLs, password prompts).\n"
         "- If an action is ambiguous or would need to be split across messages, ask instead of guessing.\n"
+        "- After the app runs an action you will see its output and may continue.\n"
         "- Do not invent a second assistant and do not wait for one.\n"
         "- When the user asks you to write a prompt, mark that prompt with a closed fence "
         "and do not mark an ordinary answer this way:\n\n"
@@ -67,40 +68,102 @@ GROK_SYSTEM_PROMPT = (
 )
 
 
-INTERACT_ASK = (
-    "This is an Interact with Local handoff inside Monitor Maid.\n"
-    "Use this Grok Build session only. Do not ask for the local model's transcript.\n"
-    "If that session contains work the local model on this computer should do, "
-    "write exactly one task in a closed fence:\n\n"
-    "```maid-to-local\n"
-    "the task, written as a normal user message\n"
-    "```\n\n"
-    "The local model sees only that task, plus its own earlier chat. "
-    "It may ask the app to run host commands. "
-    "You will be told only what the app ran and what came back "
-    "(status, exit code, stdout, and stderr), not the local model's other text.\n"
-    "Inside the fence, do not mention Grok or that another model wrote the task.\n"
-    "If there is nothing for the local model to do, reply with no maid-to-local fence."
-)
+def delegate_ask(worker: str = "local") -> str:
+    """Ask a session agent for one task the cheap local model can do."""
+    return (
+        f"This is a Delegate to @{worker} request inside Monitor Maid.\n"
+        "Use this session only. Do not ask for the local model's transcript.\n"
+        f"@{worker} is a small model running on this computer. It costs nothing to use. "
+        "It is good at reading and summarising files, searching, running host commands "
+        "and reporting their output, and routine edits. Keep work that needs judgement.\n"
+        f"If this session contains work @{worker} should do, write exactly one task "
+        "in a closed fence:\n\n"
+        f"```maid-to:{worker}\n"
+        "the task, written as a normal user message\n"
+        "```\n\n"
+        f"@{worker} sees only that task, plus its own earlier chat. "
+        "It may ask the app to run host commands. "
+        "You will get back its reply, and what the app ran and what came back.\n"
+        "Inside the fence, do not mention that another model wrote the task.\n"
+        f"If there is nothing for @{worker} to do, reply with no maid-to fence."
+    )
+
+
+INTERACT_ASK = delegate_ask("local")
+
+
+def routing_preamble(handle: str, others: list[str]) -> str:
+    """Sent once, at the start of a Grok or Claude session inside the wrapper."""
+    roster = "\n".join(f"- {line}" for line in others) or "- (none yet)"
+    return (
+        f"[Monitor Maid] You are @{handle}, one of several models in this session.\n"
+        f"Other agents:\n{roster}\n\n"
+        "To hand a task to one of them, write a closed fence with its handle:\n\n"
+        "```maid-to:local\n"
+        "the task, written as a normal user message\n"
+        "```\n\n"
+        "The app delivers it and sends you back the outcome: the agent's reply and "
+        "any host commands it ran. Write `maid-to:local noreply` when you do not "
+        "need the outcome. Every hand-off counts against a small budget the user sets.\n"
+        "Local models cost nothing to run. Hand them self-contained work such as "
+        "reading or summarising files, searching, and running commands, so long "
+        "inputs do not have to pass through you.\n"
+        "If you need a host command run that you cannot run yourself, write one "
+        "JSON object in a maid-exec fence:\n\n"
+        "```maid-exec\n"
+        '{"op":"shell","command":"ls"}\n'
+        "```\n\n"
+        "The app asks the user when its rules say so, runs it, and sends you the result.\n"
+        "---\n\n"
+    )
+
+
+def route_task_prompt(source: str, text: str, *, receiver_knows: bool) -> str:
+    """A task from another agent. A local model is not told who wrote it."""
+    if not receiver_knows:
+        return text
+    return f"Task from @{source}:\n\n{text}"
+
+
+def _follow(target: str, final: bool) -> str:
+    if final:
+        return (
+            "The hand-off budget for this message is used up. Do not assign another task "
+            "or request another host command. Reply briefly."
+        )
+    return (
+        f"If more work remains for @{target}, write exactly one closed maid-to:{target} fence. "
+        "If the work is finished, reply with no maid-to fence."
+    )
+
+
+def return_prompt(target: str, reply: str, report: str, *, final: bool) -> str:
+    """The outcome of a task this agent handed to @target."""
+    body = reply.strip() or "(no text)"
+    return (
+        f"@{target} finished the task you sent.\n\n"
+        f"Its reply:\n{body}\n\n"
+        f"Host commands:\n{report}\n\n"
+        f"{_follow(target, final)}"
+    )
 
 
 def interact_result_prompt(report: str, *, final: bool) -> str:
-    """Wrapper results for Grok. This is not the local model's reply."""
-    if final:
-        follow = (
-            "This is the last round. Do not assign another task. "
-            "Reply briefly and do not include a maid-to-local fence."
-        )
-    else:
-        follow = (
-            "If more work remains for the local model, write exactly one closed "
-            "maid-to-local fence, as a normal user message, and do not mention Grok inside it. "
-            "If the work is finished, reply with no maid-to-local fence."
-        )
+    """Host results only. Kept for callers that send no reply text."""
+    return return_prompt("local", "", report, final=final)
+
+
+def results_prompt(report: str, *, final: bool) -> str:
+    """Host results for the agent that asked for the commands."""
+    follow = (
+        "The hand-off budget for this message is used up. Do not request another host "
+        "command. Reply briefly."
+        if final
+        else "Continue. Request another host command with maid-exec if you need one, "
+        "or reply without one when you are finished."
+    )
     return (
-        "The wrapper ran the local model's host commands. "
-        "The report below is from the wrapper. "
-        "It is not the local model's reply, and that reply was not included.\n\n"
+        "The app ran the host commands from your last reply.\n\n"
         f"{report}\n\n"
         f"{follow}"
     )

@@ -8,7 +8,7 @@ from monitor_maid.models import CommandRecord, Prompt, Session, Summary, Turn, d
 
 
 def _actor_line(turn: Turn) -> str:
-    label = display_actor(turn.actor, turn.kind, turn.visible_to_local, turn.metadata)
+    label = display_actor(turn.actor, turn.kind, turn.visible_to_local, turn.metadata, turn.agent)
     note = ""
     if turn.actor in {"grok", "claude"} or (turn.actor == "user" and not turn.visible_to_local):
         note = " (not visible to the local model)"

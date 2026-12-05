@@ -71,16 +71,10 @@ def test_local_session_dialog_requires_a_real_folder(tmp_path, qapp):
     assert dialog.choice_folder == str(tmp_path.resolve())
 
 
-def test_interact_returns_command_results_and_stops_at_the_live_limit(tmp_path, qapp, monkeypatch):
-    prompts: list[str] = []
-    local_calls: list[str] = []
-
+def _grok_run(prompts: list[str], replies: list[str]):
     def fake_run(spec, on_update=None, *, binary=None):
         prompts.append(spec.prompt)
-        if len(prompts) == 1:
-            text = "```maid-to-local\nPrint hello-from-local with the shell.\n```"
-        else:
-            text = "```maid-to-local\nDo it again.\n```"
+        text = replies[min(len(prompts), len(replies)) - 1]
         return RunResult(
             exit_code=0,
             session_id="11111111-1111-4111-8111-111111111111",
@@ -90,20 +84,11 @@ def test_interact_returns_command_results_and_stops_at_the_live_limit(tmp_path, 
             refused=False,
         )
 
-    def fake_chat(self, model, messages, timeout):
-        local_calls.append(messages[-1]["content"])
-        return LLMReply(
-            text=(
-                "local-only-prose\n"
-                "```maid-exec\n"
-                '{"op":"shell","command":"echo hello-from-local"}\n'
-                "```"
-            )
-        )
+    return fake_run
 
-    monkeypatch.setattr("monitor_maid.orchestrator.run_prompt", fake_run)
+
+def _open(tmp_path, qapp, monkeypatch):
     monkeypatch.setattr("monitor_maid.orchestrator.grok_available", lambda: True)
-    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
     db = Database(tmp_path / "maid.db")
     db.migrate()
     window = MainWindow(db)
@@ -111,61 +96,168 @@ def test_interact_returns_command_results_and_stops_at_the_live_limit(tmp_path, 
     qapp.processEvents()
     window.orchestrator.new_session(cwd=str(tmp_path))
     qapp.processEvents()
+    window.orchestrator.ensure_agent("grok", "grok", "grok-test")
+
+    def no_dialog(request, on_done):
+        raise AssertionError(f"unexpected hand-off dialog: {request}")
+
+    window.hooks.open_forward = no_dialog
+    return db, window
+
+
+def test_delegate_runs_the_task_feeds_results_back_and_returns_the_outcome(
+    tmp_path, qapp, monkeypatch
+):
+    prompts: list[str] = []
+    local_calls: list[list[dict]] = []
+    monkeypatch.setattr(
+        "monitor_maid.orchestrator.run_prompt",
+        _grok_run(
+            prompts,
+            [
+                "```maid-to-local\nPrint hello-from-local with the shell.\n```",
+                "```maid-to:local\nDo it again.\n```",
+            ],
+        ),
+    )
+
+    def fake_chat(self, model, messages, timeout):
+        local_calls.append(messages)
+        if len(local_calls) == 1:
+            return LLMReply(
+                text=(
+                    "running it\n"
+                    "```maid-exec\n"
+                    '{"op":"shell","command":"echo hello-from-local"}\n'
+                    "```"
+                )
+            )
+        return LLMReply(text="done-local: it printed hello")
+
+    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
+    db, window = _open(tmp_path, qapp, monkeypatch)
     session = window.orchestrator.current()
-    assert session is not None
     assert session.cwd == str(tmp_path)
-    assert window.orchestrator.cwd == str(tmp_path)
-    assert session.grok_relay_limit == 4
     db.add_turn(session.id, actor="user", kind="message", content="secret-local-fact")
     window.orchestrator.set_execution_mode("automatic", 4)
+    # Three hand-offs: the task to local, host results back to local, and the
+    # outcome back to Grok.
+    window.orchestrator.set_route_mode("auto_n", 3)
 
-    dropped = {"done": False}
-
-    def shrink_limit(text: str) -> None:
-        if dropped["done"] or "Local model is working" not in text:
-            return
-        dropped["done"] = True
-        window.orchestrator.set_relay_mode("manual", 1)
-
-    window.orchestrator.status_message.connect(shrink_limit)
     assert window.orchestrator.submit_interact()
     _wait_idle(window, qapp)
 
-    assert dropped["done"]
-    assert len(local_calls) == 1
-    assert len(prompts) == 2
-    assert prompts[0] == INTERACT_ASK
-    assert "secret-local-fact" not in prompts[0]
-    assert "secret-local-fact" not in prompts[1]
-    assert "local-only-prose" not in prompts[1]
+    assert len(prompts) == 2, window.status_label.text()
+    assert prompts[0].endswith(INTERACT_ASK)
+    assert "You are @grok" in prompts[0]
+    assert "@local" in prompts[0]
+    assert "You are @grok" not in prompts[1]
+    assert all("secret-local-fact" not in prompt for prompt in prompts)
+    # Local saw its command output and finished the task.
+    assert len(local_calls) == 2
+    assert "hello-from-local" in local_calls[1][-1]["content"]
+    # Grok got local's reply and the host report, and was told to stop.
+    assert "done-local" in prompts[1]
     assert "hello-from-local" in prompts[1]
     assert "exit code: 0" in prompts[1]
-    assert "Do not assign another task" in prompts[1]
-    assert window.orchestrator.current().grok_relay_used == 0
-    local = "\n".join(message["content"] for message in build_local_messages(db.list_turns(session.id)))
+    assert "budget for this message is used up" in prompts[1]
+    # Grok's second task was not followed after the budget ran out.
+    assert window.orchestrator.current().route_used == 3
+    local = "\n".join(
+        message["content"] for message in build_local_messages(db.list_turns(session.id))
+    )
     assert "secret-local-fact" in local
     assert "Print hello-from-local with the shell." in local
-    assert "Interact with Local handoff" not in local
+    assert "Do it again." not in local
+    assert "Delegate to @local" not in local
     _close(window, db, qapp)
     db.close()
 
 
-def test_interact_limit_zero_does_not_call_grok(tmp_path, qapp, monkeypatch):
+def test_declining_a_hand_off_stops_the_chain(tmp_path, qapp, monkeypatch):
+    prompts: list[str] = []
+    monkeypatch.setattr(
+        "monitor_maid.orchestrator.run_prompt",
+        _grok_run(prompts, ["```maid-to:local\nList the files.\n```"]),
+    )
+
+    def fail_chat(*_args, **_kwargs):
+        raise AssertionError("local was called after the hand-off was declined")
+
+    monkeypatch.setattr(OllamaClient, "chat", fail_chat)
+    db, window = _open(tmp_path, qapp, monkeypatch)
+    window.orchestrator.set_route_mode("manual", 4)
+    asked = []
+
+    def decline(request, on_done):
+        asked.append((request.source, request.target, request.kind))
+        on_done(False)
+
+    window.hooks.open_forward = decline
+    assert window.orchestrator.send("grok", "Have local list the files.")
+    _wait_idle(window, qapp)
+    assert asked == [("grok", "local", "route")]
+    assert len(prompts) == 1
+    assert "was not sent" in window.status_label.text()
+    _close(window, db, qapp)
+    db.close()
+
+
+def test_unknown_handle_is_reported_and_not_sent(tmp_path, qapp, monkeypatch):
+    prompts: list[str] = []
+    monkeypatch.setattr(
+        "monitor_maid.orchestrator.run_prompt",
+        _grok_run(prompts, ["```maid-to:nobody\nHello.\n```"]),
+    )
+    db, window = _open(tmp_path, qapp, monkeypatch)
+    assert window.orchestrator.send("grok", "hi")
+    _wait_idle(window, qapp)
+    turns = db.list_turns(window.orchestrator.current().id)
+    assert any("@nobody, which is not in this session" in t.content for t in turns)
+    _close(window, db, qapp)
+    db.close()
+
+
+def test_delegate_limit_zero_does_not_call_grok(tmp_path, qapp, monkeypatch):
     def fail_run(*_args, **_kwargs):
-        raise AssertionError("Grok was called even though Forward N is 0")
+        raise AssertionError("Grok was called even though the hop limit is 0")
 
     monkeypatch.setattr("monitor_maid.orchestrator.run_prompt", fail_run)
-    monkeypatch.setattr("monitor_maid.orchestrator.grok_available", lambda: True)
-    db = Database(tmp_path / "maid.db")
-    db.migrate()
-    window = MainWindow(db)
-    window.show()
-    qapp.processEvents()
-    window.orchestrator.new_session()
-    qapp.processEvents()
-    window.orchestrator.set_relay_mode("manual", 0)
-    assert window.orchestrator.submit_interact()
-    _wait_idle(window, qapp)
+    db, window = _open(tmp_path, qapp, monkeypatch)
+    window.orchestrator.set_route_mode("auto_n", 0)
+    assert window.orchestrator.submit_interact() is False
     assert "limit is 0" in window.status_label.text()
+    _close(window, db, qapp)
+    db.close()
+
+
+def test_claude_command_request_runs_and_the_result_goes_back(tmp_path, qapp, monkeypatch):
+    prompts: list[str] = []
+    replies = [
+        "I can't run that here.\n"
+        "```bash\necho example-only\n```\n"
+        '```maid-exec\n{"op":"shell","command":"echo from-host"}\n```',
+        "All done.",
+    ]
+    monkeypatch.setattr(
+        "monitor_maid.orchestrator.run_claude_prompt", _grok_run(prompts, replies)
+    )
+    db, window = _open(tmp_path, qapp, monkeypatch)
+    window.orchestrator.ensure_agent("claude", "claude", "haiku")
+    window.orchestrator.set_execution_mode("automatic", 4)
+    window.orchestrator.set_route_mode("auto_n", 4)
+    assert window.orchestrator.send("claude", "Run echo from-host for me.")
+    _wait_idle(window, qapp)
+
+    assert len(prompts) == 2
+    assert "You are @claude" in prompts[0]
+    assert prompts[0].endswith("Run echo from-host for me.")
+    assert "The app ran the host commands" in prompts[1]
+    assert "from-host" in prompts[1]
+    commands = db.list_commands(window.orchestrator.current().id)
+    # The bash example was not treated as a request.
+    assert [c.command for c in commands] == ["echo from-host"]
+    assert window.orchestrator.agent("claude").external_id
+    assert window.orchestrator.current().route_used == 1
     _close(window, db, qapp)
     db.close()

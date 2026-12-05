@@ -14,9 +14,9 @@ def _session() -> Session:
         execution_mode="manual",
         auto_limit=4,
         auto_used=0,
-        grok_relay_mode="manual",
-        grok_relay_limit=4,
-        grok_relay_used=0,
+        route_mode="manual",
+        route_limit=4,
+        route_used=0,
         monitor_mode=True,
         ollama_model="llama3.2",
     )
