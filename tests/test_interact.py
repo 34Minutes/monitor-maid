@@ -304,3 +304,71 @@ def test_reopening_a_session_puts_its_agents_back_in_the_boxes(tmp_path, qapp, m
     assert specs and specs[0].resume_id == "claude-abc"
     assert [a.handle for a in db.list_agents(first.id)].count("claude") == 1
     _close(window, db, qapp)
+
+
+def _reject_all(window) -> None:
+    from monitor_maid.models import ApprovalResult
+
+    window.hooks.open_approval = lambda request, on_done: on_done(ApprovalResult("reject"))
+
+
+def test_rejected_claude_command_is_reported_back(tmp_path, qapp, monkeypatch):
+    prompts: list[str] = []
+    replies = [
+        '```maid-exec\n{"op":"shell","command":"echo nope"}\n```',
+        "Understood, I will not run it.",
+    ]
+    monkeypatch.setattr(
+        "monitor_maid.orchestrator.run_claude_prompt", _grok_run(prompts, replies)
+    )
+    db, window = _open(tmp_path, qapp, monkeypatch)
+    window.orchestrator.ensure_agent("claude", "claude", "haiku")
+    window.orchestrator.set_execution_mode("manual", 0)
+    window.orchestrator.set_route_mode("auto_n", 4)
+    _reject_all(window)
+    assert window.orchestrator.send("claude", "Run echo nope.")
+    _wait_idle(window, qapp)
+
+    assert len(prompts) == 2, window.status_label.text()
+    assert "status: rejected" in prompts[1]
+    assert "not run: echo nope" in prompts[1]
+    assert "Rejected by the user." in prompts[1]
+    assert "were not run" in prompts[1]
+    assert window.orchestrator.current().route_used == 1
+    _close(window, db, qapp)
+    db.close()
+
+
+def test_rejected_local_command_reaches_local_and_then_the_sender(
+    tmp_path, qapp, monkeypatch
+):
+    prompts: list[str] = []
+    local_calls: list[list[dict]] = []
+    monkeypatch.setattr(
+        "monitor_maid.orchestrator.run_prompt",
+        _grok_run(prompts, ["```maid-to:local\nRun echo nope.\n```", "ok"]),
+    )
+
+    def fake_chat(self, model, messages, timeout):
+        local_calls.append(messages)
+        if len(local_calls) == 1:
+            return LLMReply(text='```maid-exec\n{"op":"shell","command":"echo nope"}\n```')
+        return LLMReply(text="The command was rejected, so I could not run it.")
+
+    monkeypatch.setattr(OllamaClient, "chat", fake_chat)
+    db, window = _open(tmp_path, qapp, monkeypatch)
+    window.orchestrator.set_execution_mode("manual", 0)
+    window.orchestrator.set_route_mode("auto_n", 4)
+    _reject_all(window)
+    assert window.orchestrator.send("grok", "Get local to echo nope.")
+    _wait_idle(window, qapp)
+
+    # Local was told its command was rejected, and answered from that.
+    assert len(local_calls) == 2, window.status_label.text()
+    assert "Rejected by the user." in local_calls[1][-1]["content"]
+    # Grok got local's real answer and the report, not an empty turn.
+    assert len(prompts) == 2
+    assert "could not run it" in prompts[1]
+    assert "status: rejected" in prompts[1]
+    _close(window, db, qapp)
+    db.close()

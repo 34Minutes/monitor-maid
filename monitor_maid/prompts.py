@@ -173,11 +173,13 @@ def results_prompt(report: str, *, final: bool) -> str:
         else "Continue. Request another host command with maid-exec if you need one, "
         "or reply without one when you are finished."
     )
-    return (
-        "The app ran the host commands from your last reply.\n\n"
-        f"{report}\n\n"
-        f"{follow}"
-    )
+    head = "The app ran the host commands from your last reply."
+    if "status: rejected" in report or "status: blocked" in report:
+        head = (
+            "The app handled the host commands from your last reply. Any marked rejected "
+            "or blocked were not run and have no output; do not request them again unchanged."
+        )
+    return f"{head}\n\n{report}\n\n{follow}"
 
 
 NOTE_SYSTEM_PROMPT = (

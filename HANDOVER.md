@@ -26,7 +26,7 @@ Branch `agent-refactor`, not pushed, not merged to `main`.
 - `2e85679`: the agent refactor described below.
 - Uncommitted on 2026-12-05: real-model fixes, whole-session summaries, and the MCP server.
 
-122 tests pass.
+124 tests pass.
 
 **Tested against real models on 2026-12-05** (Claude `haiku`, Ollama `hermes-4-14b`), driven
 headlessly against a throwaway database. Both paths work end to end:
@@ -54,7 +54,8 @@ That testing found and fixed:
   written for compatibility but context building uses `agent` (`context.is_local_context`).
 - **Steps** (`models.Step`, orchestrator `_start_steps` … `_after_reply`). A job is a list of
   steps. Each step delivers to one agent, runs the `maid-exec` requests in the reply, then:
-  1. if commands ran, sends the results back to the same agent (`results` step);
+  1. if it asked for commands, sends the results back to the same agent (`results` step),
+     including rejected and blocked ones (marked `not run:`), so the agent knows they did not run;
   2. otherwise follows closed `maid-to:` fences (`route` steps);
   3. otherwise returns the outcome to the sender (`return` step) using `reply_chain`, a stack of
      handles waiting for an outcome.
@@ -143,9 +144,6 @@ database both sessions came back with `opus` and their Claude and Grok sessions.
 
 ## Known gaps
 
-- A rejected or blocked command is not reported back to the agent that asked for it: a results step
-  is sent only when something ran. In a real Grok run the local model's turn then ended with
-  nothing useful, and Grok had to delegate again.
 - No setting in the UI for the MCP tools; only the environment variable.
 - A tool call longer than a few minutes (slow approvals) has not been tried against real Claude.
 - "Create prompt with Grok" and command review still use `grok-build.json` (`_grok_config_spec`).

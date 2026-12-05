@@ -1139,8 +1139,9 @@ class Orchestrator(QObject):
             self._finish_job()
             return
         records = [r for r in self.db.list_commands(sid) if r.id not in before]
-        ran = [r for r in records if r.status in {"done", "failed", "timeout"}]
-        if ran and not step.final:
+        # Rejected and blocked requests go back too, so the agent knows they did
+        # not run instead of waiting on (or guessing) their output.
+        if records and not step.final:
             self._chain.insert(
                 0,
                 Step(
@@ -2223,7 +2224,8 @@ def _command_report(records: list[CommandRecord], *, brief: bool = False) -> str
         if record.decision:
             lines.append(f"decision: {record.decision}")
         if record.command:
-            lines.append(f"ran: {record.command}")
+            label = "not run" if record.status in {"rejected", "blocked"} else "ran"
+            lines.append(f"{label}: {record.command}")
         if record.exit_code is not None:
             lines.append(f"exit code: {record.exit_code}")
         elif record.status in {"rejected", "blocked"}:
