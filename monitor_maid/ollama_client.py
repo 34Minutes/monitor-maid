@@ -12,8 +12,11 @@ from monitor_maid.models import LLMReply
 # request, and many models are trained far beyond what a laptop can hold.
 AUTO_CONTEXT_CAP = 16_384
 
-# (base url, model) -> num_ctx to send, or 0 to send none. Looked up once.
-_context_cache: dict[tuple[str, str], int] = {}
+# Ollama's context when nothing sets num_ctx. Older versions used 2048.
+OLLAMA_DEFAULT_CONTEXT = 4096
+
+# (base url, model) -> (num_ctx to send or 0, context in effect). Looked up once.
+_context_cache: dict[tuple[str, str], tuple[int, int]] = {}
 _cache_lock = threading.Lock()
 
 
@@ -118,33 +121,42 @@ class OllamaClient:
         """
         if self.num_ctx:
             return self.num_ctx
+        choice = self._context_choice(model)
+        return choice[0] if choice else 0
+
+    def context_size(self, model: str) -> int:
+        """Tokens the model will actually hold for one request.
+
+        When Ollama cannot be asked, assume its small default, so a chat is
+        trimmed too much rather than cut silently by Ollama.
+        """
+        if self.num_ctx:
+            return self.num_ctx
+        choice = self._context_choice(model)
+        return choice[1] if choice else OLLAMA_DEFAULT_CONTEXT
+
+    def _context_choice(self, model: str) -> tuple[int, int] | None:
+        """(num_ctx to send or 0, context in effect), looked up once per model."""
         key = (self.base_url, canonical_model(model))
         with _cache_lock:
             if key in _context_cache:
                 return _context_cache[key]
         try:
-            value = self._auto_context(model)
+            payload = self._show(model)
         except (httpx.HTTPError, ValueError):
             # Unknown models and an unreachable server are reported by chat.
             # Do not cache, so the next request looks again.
-            return 0
+            return None
+        choice = _choose_context(payload)
         with _cache_lock:
-            _context_cache[key] = value
-        return value
+            _context_cache[key] = choice
+        return choice
 
-    def _auto_context(self, model: str) -> int:
+    def _show(self, model: str) -> object:
         with self._client(15) as client:
             response = client.post(f"{self.base_url}/api/show", json={"model": model})
             response.raise_for_status()
-            payload = response.json()
-        if not isinstance(payload, dict):
-            return 0
-        if _modelfile_num_ctx(payload.get("parameters")):
-            return 0
-        trained = _trained_context(payload.get("model_info"))
-        if trained is None:
-            return AUTO_CONTEXT_CAP
-        return min(trained, AUTO_CONTEXT_CAP)
+            return response.json()
 
     def _options(self, model: str) -> dict:
         num_ctx = self.context_option(model)
@@ -260,6 +272,18 @@ def apply_model_switch(client: OllamaClient, target: str, previous: str | None =
         client.stop_model(name)
     if model_needs_start(running, target):
         client.start_model(target)
+
+
+def _choose_context(payload: object) -> tuple[int, int]:
+    """(num_ctx to send or 0, context in effect) from an /api/show payload."""
+    if not isinstance(payload, dict):
+        return 0, OLLAMA_DEFAULT_CONTEXT
+    own = _modelfile_num_ctx(payload.get("parameters"))
+    if own:
+        return 0, own
+    trained = _trained_context(payload.get("model_info"))
+    chosen = min(trained, AUTO_CONTEXT_CAP) if trained else AUTO_CONTEXT_CAP
+    return chosen, chosen
 
 
 def _modelfile_num_ctx(parameters: object) -> int | None:

@@ -26,7 +26,7 @@ Branch `agent-refactor`, not pushed, not merged to `main`.
 - `2e85679`: the agent refactor described below.
 - Uncommitted on 2026-12-05: real-model fixes, whole-session summaries, and the MCP server.
 
-113 tests pass.
+117 tests pass.
 
 **Tested against real models on 2026-12-05** (Claude `haiku`, Ollama `hermes-4-14b`), driven
 headlessly against a throwaway database. Both paths work end to end:
@@ -106,14 +106,25 @@ wins; else a model whose Modelfile sets `num_ctx` keeps it (both installed model
 `AUTO_CONTEXT_CAP` (16,384). The same value is sent when a model is loaded (`start_model`),
 because a different `num_ctx` makes Ollama reload the model.
 
+Every Ollama chat goes through `orchestrator._local_chat`, which calls `context.fit_messages` with
+`OllamaClient.context_size(model)` (the context actually in effect, Modelfile value included).
+It keeps the system prompt and the newest whole messages within the context minus a reply reserve
+(a quarter, at most 4,096 tokens), estimating 3 characters per token. It adds a line to the system
+prompt saying earlier messages were left out. If the newest message alone is too long, it keeps its
+end, where a summary's instruction is. The status bar reports what was left out.
+
+What real Ollama 0.40.14 does without this, checked on 2026-12-05 with `num_ctx` 2048: a long
+chat of many messages still works, because Ollama keeps the system prompt and drops old turns
+itself, but it filled 1,991 of 2,048 tokens before the reply. A single message larger than the
+context is refused with HTTP 400 ("exceeds the available context size"); trimmed, it is answered.
+The tests stub `OllamaClient._show` in `tests/conftest.py`, so no test asks a real Ollama.
+
 ## Known gaps
 
 - Grok has `grok mcp add`, but it writes to `~/.grok/config.toml` and has no per-run flag. Grok
   still uses fences.
 - No setting in the UI for the MCP tools; only the environment variable.
 - A tool call longer than a few minutes (slow approvals) has not been tried against real Claude.
-- Local chats are still not trimmed. With `num_ctx` set (below), a chat longer than the context
-  still loses its start silently; it just takes longer to get there.
 - Reopening a session does not put its agents back into the input boxes.
 - "Create prompt with Grok" and command review still use `grok-build.json` (`_grok_config_spec`).
 - `ui/main_window.py` is still about 1,900 lines.

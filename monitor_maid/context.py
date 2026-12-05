@@ -146,6 +146,71 @@ def _note_messages(turns: list[Turn], instruction: str, cwd: str | None) -> list
     ]
 
 
+# Rough characters per token. Code and non-English text run denser than
+# English prose, so this errs toward trimming too much.
+CHARS_PER_TOKEN = 3
+# Role markers and template tokens around each message.
+_MESSAGE_OVERHEAD = 8
+TRIM_NOTE = "Earlier messages in this chat were left out to fit the model's context."
+_CUT_MARK = "…(the start of this message was cut to fit the model's context)\n"
+
+
+def estimate_tokens(message: dict[str, str]) -> int:
+    return len(message.get("content") or "") // CHARS_PER_TOKEN + _MESSAGE_OVERHEAD
+
+
+def reply_reserve(context_tokens: int) -> int:
+    """Tokens left free for the model's answer."""
+    return min(4096, max(256, context_tokens // 4))
+
+
+def fit_messages(
+    messages: list[dict[str, str]], context_tokens: int
+) -> tuple[list[dict[str, str]], str]:
+    """Keep the system message and the newest messages that fit the context.
+
+    Ollama drops the start of a chat that is too long, which usually means
+    the system prompt. This drops whole old messages instead, tells the
+    model so, and keeps the end of the newest message if that alone is too
+    long. Returns the messages and a note for the person, empty if nothing
+    was left out.
+    """
+    budget = context_tokens - reply_reserve(context_tokens)
+    if sum(estimate_tokens(m) for m in messages) <= budget:
+        return messages, ""
+    has_system = bool(messages) and messages[0].get("role") == "system"
+    system = dict(messages[0]) if has_system else {"role": "system", "content": ""}
+    system["content"] = (system["content"] + "\n\n" + TRIM_NOTE).strip()
+    rest = messages[1:] if has_system else messages
+    used = estimate_tokens(system)
+    kept: list[dict[str, str]] = []
+    cut = False
+    for message in reversed(rest):
+        size = estimate_tokens(message)
+        if used + size <= budget:
+            kept.append(message)
+            used += size
+            continue
+        if not kept:
+            room = (budget - used - _MESSAGE_OVERHEAD) * CHARS_PER_TOKEN - len(_CUT_MARK)
+            tail = message["content"][-room:] if room > 0 else ""
+            kept.append({**message, "content": _CUT_MARK + tail})
+            cut = True
+        break
+    kept.reverse()
+    # A chat should not open with the model's own reply.
+    while len(kept) > 1 and kept[0].get("role") == "assistant":
+        kept.pop(0)
+    dropped = len(rest) - len(kept)
+    parts = []
+    if dropped:
+        parts.append(f"left out {dropped} earlier message{'s' if dropped != 1 else ''}")
+    if cut:
+        parts.append("cut the start of the newest message")
+    note = (" and ".join(parts) + f" to fit a {context_tokens}-token context.").capitalize()
+    return [system, *kept], note
+
+
 def summary_messages(turns: list[Turn], *, cwd: str | None = None) -> list[dict[str, str]]:
     return _note_messages(turns, SUMMARY_INSTRUCTION, cwd)
 

@@ -235,3 +235,28 @@ def test_a_call_after_the_run_ended_is_refused(tmp_path, qapp):
     assert "no longer active" in result["content"][0]["text"]
     orc.stop_mcp()
     db.close()
+
+
+def test_local_chat_is_trimmed_to_its_context(tmp_path, qapp, monkeypatch):
+    db, orc, _hooks = _orchestrator(tmp_path)
+    sent, statuses = [], []
+    orc.status_message.connect(statuses.append)
+    monkeypatch.setattr(OllamaClient, "context_size", lambda self, model: 2048)
+
+    def chat(self, model, messages, timeout):
+        sent.append(messages)
+        return LLMReply("ok " + "r" * 1500)
+
+    monkeypatch.setattr(OllamaClient, "chat", chat)
+    for i in range(6):
+        assert orc.send("local", f"message {i} " + "m" * 1500)
+        _wait_idle(orc, qapp)
+
+    first, last = sent[0], sent[-1]
+    assert len(first) == 2
+    assert "left out" in last[0]["content"]
+    assert last[-1]["content"].startswith("message 5 ")
+    assert all("message 0 " not in m["content"] for m in last)
+    assert any("to fit a 2048-token context" in text for text in statuses)
+    orc.stop_mcp()
+    db.close()

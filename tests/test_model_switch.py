@@ -89,8 +89,11 @@ def _show_client(show: dict, num_ctx: int = 0, url: str = "http://show.test"):
     return client, requests
 
 
-def test_automatic_context():
+def test_automatic_context(monkeypatch):
+    from conftest import REAL_SHOW
     from monitor_maid.ollama_client import AUTO_CONTEXT_CAP
+
+    monkeypatch.setattr(OllamaClient, "_show", REAL_SHOW)
 
     # The Modelfile sets num_ctx: leave it to the model.
     client, _ = _show_client(
@@ -112,6 +115,26 @@ def test_automatic_context():
     client, requests = _show_client({}, num_ctx=32768, url="http://d.test")
     assert client.chat("any", [], 10).text == json.dumps({"num_ctx": 32768})
     assert "/api/show" not in requests
+    assert client.context_size("any") == 32768
+
+
+def test_context_size(monkeypatch):
+    from conftest import REAL_SHOW
+    from monitor_maid.ollama_client import OLLAMA_DEFAULT_CONTEXT
+
+    monkeypatch.setattr(OllamaClient, "_show", REAL_SHOW)
+    client, _ = _show_client({"parameters": "num_ctx 40960"}, url="http://e.test")
+    assert (client.context_option("m"), client.context_size("m")) == (0, 40960)
+    client, _ = _show_client({"model_info": {"x.context_length": 2048}}, url="http://f.test")
+    assert (client.context_option("m"), client.context_size("m")) == (2048, 2048)
+
+    def offline(self, model):
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(OllamaClient, "_show", offline)
+    unreachable = OllamaClient("http://g.test")
+    assert unreachable.context_size("m") == OLLAMA_DEFAULT_CONTEXT
+    assert unreachable.context_option("m") == 0
 
 
 class _FakeOllama:

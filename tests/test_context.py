@@ -184,3 +184,40 @@ def test_summary_covers_every_agent():
     assert "[@local]\nLOCAL_SUMMARY" in body
     assert "IGNORED_NOTICE" not in body
     assert body.rstrip().endswith("No substantial discussion.\nReply with the summary only, without a title.")
+
+
+def test_fit_messages_keeps_the_system_prompt_and_the_newest_turns():
+    from monitor_maid.context import TRIM_NOTE, fit_messages
+
+    system = {"role": "system", "content": "SYSTEM"}
+    chat = [system]
+    for i in range(40):
+        chat.append({"role": "user", "content": f"q{i} " + "x" * 300})
+        chat.append({"role": "assistant", "content": f"a{i} " + "y" * 300})
+    chat.append({"role": "user", "content": "LAST"})
+
+    same, note = fit_messages(chat[:3], 4096)
+    assert same == chat[:3] and note == ""
+
+    fitted, note = fit_messages(chat, 4096)
+    assert fitted[0]["content"] == "SYSTEM\n\n" + TRIM_NOTE
+    assert fitted[-1]["content"] == "LAST"
+    assert fitted[1]["role"] == "user"
+    assert sum(len(m["content"]) for m in fitted) // 3 < 4096 - 1024
+    assert note.startswith("Left out ") and "4096-token" in note
+    kept = fitted[1:]
+    assert kept == chat[len(chat) - len(kept):]
+
+
+def test_fit_messages_keeps_the_end_of_one_long_message():
+    from monitor_maid.context import fit_messages
+
+    big = [
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "START " + "z" * 20000 + " INSTRUCTION"},
+    ]
+    fitted, note = fit_messages(big, 2048)
+    body = fitted[1]["content"]
+    assert body.endswith(" INSTRUCTION") and "START" not in body
+    assert body.startswith("…(the start of this message was cut")
+    assert note == "Cut the start of the newest message to fit a 2048-token context."

@@ -285,3 +285,5 @@ class ForwardRequest:
 class LLMReply:
     text: str
     refused: bool = False
+    # Set when the chat was trimmed to fit the model's context.
+    trimmed: str = ""

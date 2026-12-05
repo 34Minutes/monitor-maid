@@ -24,6 +24,7 @@ from monitor_maid.context import (
     build_local_messages,
     build_review_input,
     compose_selection_prompt,
+    fit_messages,
     grok_prompt_messages,
     normalise_prompt,
     normalise_summary,
@@ -929,9 +930,10 @@ class Orchestrator(QObject):
         self.status_message.emit(f"Waiting for {who} ({model})…")
 
         def work() -> LLMReply:
-            return client.chat(model, messages, timeout)
+            return _local_chat(client, model, messages, timeout)
 
         def ok(reply: LLMReply) -> None:
+            self._report_trim(reply, model)
             self._on_reply(sid, agent, step, reply.text, reply.text)
 
         def err(exc: Exception) -> None:
@@ -1660,9 +1662,10 @@ class Orchestrator(QObject):
         timeout = settings.summary_timeout
 
         def work() -> LLMReply:
-            return client.chat(model, messages, timeout)
+            return _local_chat(client, model, messages, timeout)
 
         def ok(reply: LLMReply) -> None:
+            self._report_trim(reply, model)
             if self.db.get_session(sid) is None:
                 self._finish_job()
                 return
@@ -1688,9 +1691,10 @@ class Orchestrator(QObject):
         timeout = settings.summary_timeout
 
         def work() -> LLMReply:
-            return client.chat(model, messages, timeout)
+            return _local_chat(client, model, messages, timeout)
 
         def ok(reply: LLMReply) -> None:
+            self._report_trim(reply, model)
             if self.db.get_session(sid) is None:
                 self._finish_job()
                 return
@@ -1796,9 +1800,10 @@ class Orchestrator(QObject):
         timeout = settings.summary_timeout
 
         def work() -> LLMReply:
-            return client.chat(model, messages, timeout)
+            return _local_chat(client, model, messages, timeout)
 
         def ok(reply: LLMReply) -> None:
+            self._report_trim(reply, model)
             self._store_shutdown(sid, normalise_summary(reply.text))
             self._finish_job()
 
@@ -2136,6 +2141,10 @@ class Orchestrator(QObject):
             callback()
         self._pump_tools()
 
+    def _report_trim(self, reply: LLMReply, model: str) -> None:
+        if reply.trimmed:
+            self.status_message.emit(f"{model}: {reply.trimmed}")
+
     def _is_stateless(self, sid: str, handle: str) -> bool:
         agent = self.db.get_agent(sid, handle)
         return agent is not None and agent.stateless
@@ -2222,6 +2231,13 @@ def _clip_brief(text: str) -> str:
         cleaned[:_BRIEF_OUTPUT]
         + f"\n…({len(cleaned)} characters in all. The agent that ran this read all of it.)"
     )
+
+
+def _local_chat(client: OllamaClient, model: str, messages: list[dict], timeout: float) -> LLMReply:
+    """One Ollama chat, trimmed to fit the model's context. Runs on a worker thread."""
+    fitted, note = fit_messages(messages, client.context_size(model))
+    reply = client.chat(model, fitted, timeout)
+    return replace(reply, trimmed=note) if note else reply
 
 
 def _emit_bridge(orchestrator: Orchestrator, name: str, *args) -> None:
