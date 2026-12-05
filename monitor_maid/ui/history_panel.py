@@ -26,6 +26,7 @@ _FILTERS = (
     ("prompt", "Prompts"),
     ("grok", "Grok"),
     ("claude", "Claude"),
+    ("gemini", "Gemini"),
 )
 
 

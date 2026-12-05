@@ -4,23 +4,28 @@ from __future__ import annotations
 
 import html
 
-from monitor_maid.models import CommandRecord, Prompt, Session, Summary, Turn, display_actor
+from monitor_maid.models import (
+    ACTOR_NAMES,
+    SESSION_ACTORS,
+    CommandRecord,
+    Prompt,
+    Session,
+    Summary,
+    Turn,
+    display_actor,
+)
 
 
 def _actor_line(turn: Turn) -> str:
     label = display_actor(turn.actor, turn.kind, turn.visible_to_local, turn.metadata, turn.agent)
     note = ""
-    if turn.actor in {"grok", "claude"} or (turn.actor == "user" and not turn.visible_to_local):
+    if turn.actor in SESSION_ACTORS or (turn.actor == "user" and not turn.visible_to_local):
         note = " (not visible to the local model)"
     return f"{label}{note} — {turn.created_at}"
 
 
 def _prompt_author(prompt: Prompt) -> str:
-    if prompt.author == "grok":
-        return "Grok"
-    if prompt.author == "claude":
-        return "Claude"
-    return "Local model"
+    return ACTOR_NAMES.get(prompt.author, "Local model")
 
 
 def session_to_markdown(

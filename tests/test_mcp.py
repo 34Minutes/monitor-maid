@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 
 import httpx
 import pytest
@@ -296,6 +297,45 @@ def test_grok_runs_get_the_tools_through_an_agent_file(tmp_path, qapp, monkeypat
     assert seen["mode"] == 0o600
     assert not seen["path"].exists()  # removed when the run ended
     assert "delegate_to_local" in seen["prompt"]
+    assert orc._live_runs == set()
+    orc.stop_mcp()
+    db.close()
+
+
+def test_gemini_runs_get_the_tools_through_their_home(tmp_path, qapp, monkeypatch):
+    from monitor_maid.claude_build import RunResult as GeminiResult
+
+    db, orc, _hooks = _orchestrator(tmp_path)
+    orc.ensure_agent("gemini", "gemini", "flash")
+    seen = {}
+
+    def fake_gemini(spec, on_update=None):
+        settings = json.loads((Path(spec.home) / ".gemini" / "settings.json").read_text())
+        server = settings["mcpServers"]["maid"]
+        # Gemini expands these from the run's environment.
+        url = server["httpUrl"].replace("${MAID_MCP_URL}", spec.env["MAID_MCP_URL"])
+        auth = server["headers"]["Authorization"].replace(
+            "${MAID_MCP_TOKEN}", spec.env["MAID_MCP_TOKEN"]
+        )
+        reply = httpx.post(url, headers={"Authorization": auth}, timeout=30, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list_agents", "arguments": {}}})
+        seen.update(result=reply.json()["result"], spec=spec)
+        return GeminiResult(0, "gemini-session", "done", "done", "")
+
+    monkeypatch.setattr("monitor_maid.orchestrator.run_gemini_prompt", fake_gemini)
+    assert orc.send("gemini", "Who is here?")
+    _wait_idle(orc, qapp)
+
+    assert seen["result"]["isError"] is False
+    assert "@gemini" in seen["result"]["content"][0]["text"]
+    spec = seen["spec"]
+    assert spec.mcp is True and spec.model == "flash"
+    assert Path(spec.home).parent == tmp_path  # beside the database
+    assert "delegate_to_local" in spec.prompt
+    assert orc.agent("gemini").external_id == "gemini-session"
+    turns = db.list_turns(orc.current().id)
+    assert (turns[-1].actor, turns[-1].agent) == ("gemini", "gemini")
     assert orc._live_runs == set()
     orc.stop_mcp()
     db.close()

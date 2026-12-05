@@ -9,7 +9,7 @@ Two kinds of backend exist:
 
 - stateless (Ollama): the wrapper rebuilds the conversation from the turns
   stored under the agent's handle on every call.
-- session (Grok Build, Claude Code): the CLI keeps its own history. The
+- session (Grok Build, Claude Code, Gemini CLI): the CLI keeps its own history. The
   wrapper sends only the new message and resumes ``external_id``.
 """
 
@@ -31,9 +31,13 @@ BACKENDS: dict[str, Backend] = {
     "ollama": Backend("ollama", "Ollama", "local_llm", stateless=True),
     "grok": Backend("grok", "Grok Build", "grok", stateless=False),
     "claude": Backend("claude", "Claude", "claude", stateless=False),
+    "gemini": Backend("gemini", "Gemini", "gemini", stateless=False),
 }
 
-_DEFAULT_HANDLE = {"ollama": "local", "grok": "grok", "claude": "claude"}
+# Backends whose CLI keeps the conversation. Their actor names match.
+SESSION_BACKENDS = frozenset(name for name, spec in BACKENDS.items() if not spec.stateless)
+
+_DEFAULT_HANDLE = {"ollama": "local", "grok": "grok", "claude": "claude", "gemini": "gemini"}
 
 _HANDLE = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
 
@@ -89,11 +93,11 @@ def legacy_agent(actor: str, visible_to_local: bool, metadata: dict | None) -> s
     from the local model was sent to the channel in its metadata. A hidden
     host notice belongs to nobody.
     """
-    if actor in {"grok", "claude"}:
+    if actor in SESSION_BACKENDS:
         return actor
     if visible_to_local:
         return "local"
     if actor == "user":
         channel = str((metadata or {}).get("channel") or "grok")
-        return channel if channel in {"grok", "claude"} else "grok"
+        return channel if channel in SESSION_BACKENDS else "grok"
     return ""

@@ -14,6 +14,7 @@ import logging
 import os
 import threading
 import uuid
+from pathlib import Path
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
@@ -47,9 +48,13 @@ from monitor_maid.grok_build import (
     save_config,
 )
 from monitor_maid.grok_build import grok_available
-from monitor_maid.agents import BACKENDS, Agent, default_handle, valid_handle
+from monitor_maid.agents import BACKENDS, SESSION_BACKENDS, Agent, default_handle, valid_handle
 from monitor_maid.claude_build import RunSpec as ClaudeSpec
 from monitor_maid.claude_build import run_prompt as run_claude_prompt
+from monitor_maid.gemini_build import RunSpec as GeminiSpec
+from monitor_maid.gemini_build import ensure_home as ensure_gemini_home
+from monitor_maid.gemini_build import home_dir as gemini_home_dir
+from monitor_maid.gemini_build import run_prompt as run_gemini_prompt
 from monitor_maid.instructions import (
     cut_after_requests,
     has_open_route,
@@ -60,6 +65,7 @@ from monitor_maid.instructions import (
     strip_fences,
 )
 from monitor_maid.models import (
+    SESSION_ACTORS,
     NO_SUBSTANTIAL,
     ApprovalRequest,
     ApprovalResult,
@@ -448,7 +454,7 @@ class Orchestrator(QObject):
             return False
         agent = self.db.get_agent(session.id, handle)
         if agent is None or agent.stateless:
-            self.status_message.emit("Start Grok or Claude in a box first.")
+            self.status_message.emit("Start Grok, Claude or Gemini in a box first.")
             return False
         if agent.backend == "grok" and not grok_available():
             self.status_message.emit(
@@ -500,7 +506,7 @@ class Orchestrator(QObject):
         handle: str | None = None,
     ) -> bool:
         """Send one box to Grok or Claude. The wrapper session stores the turn."""
-        if backend not in {"grok", "claude"} or not text.strip() or not self._can_submit():
+        if backend not in SESSION_BACKENDS or not text.strip() or not self._can_submit():
             return False
         name = handle or self._first_handle(backend) or backend
         self.ensure_agent(
@@ -544,7 +550,12 @@ class Orchestrator(QObject):
         if self.current() is None:
             self.status_message.emit("Open a local session first.")
             return False
-        name = handle or self._first_handle("grok") or self._first_handle("claude")
+        name = (
+            handle
+            or self._first_handle("grok")
+            or self._first_handle("claude")
+            or self._first_handle("gemini")
+        )
         if name is None:
             if not grok_available():
                 self.status_message.emit(
@@ -978,6 +989,24 @@ class Orchestrator(QObject):
                 spec.env = {"MCP_TOOL_TIMEOUT": str(TOOL_WAIT_S * 1000)}
                 self._live_runs.add((sid, agent.handle))
             runner = run_claude_prompt
+        elif agent.backend == "gemini":
+            spec = GeminiSpec(
+                cwd=cwd,
+                prompt=prompt,
+                resume_id=resume,
+                new_session_id=new_id,
+                model=model,
+                always_approve=agent.always_approve,
+                home=str(self.gemini_home()),
+            )
+            server = self._ensure_mcp()
+            if server is not None:
+                token = server.issue(Caller(sid, agent.handle))
+                # The home's settings name the server by these variables.
+                spec.mcp = True
+                spec.env = {"MAID_MCP_URL": server.url, "MAID_MCP_TOKEN": token}
+                self._live_runs.add((sid, agent.handle))
+            runner = run_gemini_prompt
         else:
             spec = RunSpec(
                 cwd=cwd,
@@ -1584,7 +1613,7 @@ class Orchestrator(QObject):
         return loaded
 
     def _reload_item(self, item: HistoryItem) -> HistoryItem | None:
-        if item.kind in {"question", "answer", "grok"}:
+        if item.kind in {"question", "answer"} or item.kind in SESSION_ACTORS:
             turn = self.db.get_turn(item.source_id)
             if turn is None:
                 return None
@@ -1652,8 +1681,8 @@ class Orchestrator(QObject):
         if isinstance(author, Agent):
             actor, handle = author.actor, author.handle
         else:
-            actor = author if author in {"grok", "claude"} else "local_llm"
-            handle = {"grok": "grok", "claude": "claude"}.get(actor, "local")
+            actor = author if author in SESSION_ACTORS else "local_llm"
+            handle = actor if actor in SESSION_ACTORS else "local"
         bodies = parse_prompts(text)
         turn = self.db.add_turn(
             sid,
@@ -1871,6 +1900,10 @@ class Orchestrator(QObject):
 
     def grok_config_file(self):
         return config_path(self.db.path)
+
+    def gemini_home(self) -> Path:
+        """The app's own Gemini config folder, beside the database."""
+        return ensure_gemini_home(gemini_home_dir(self.db.path.parent))
 
     def _grok_config_spec(self, prompt: str, *, bind: bool) -> RunSpec:
         """A Grok run from the stored Grok settings, for review and Create prompt."""

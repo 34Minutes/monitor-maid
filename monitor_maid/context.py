@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import replace
 
 from monitor_maid.models import (
+    ACTOR_NAMES,
+    SESSION_ACTORS,
     NO_SUBSTANTIAL,
     HistoryItem,
     Prompt,
@@ -28,7 +30,7 @@ from monitor_maid.prompts import (
 
 def is_local_context(turn: Turn, agent: str = "local") -> bool:
     """True when this turn is part of the conversation of a stateless agent."""
-    if turn.actor in {"grok", "claude"}:
+    if turn.actor in SESSION_ACTORS:
         return False
     if turn.agent:
         return turn.agent == agent
@@ -36,7 +38,7 @@ def is_local_context(turn: Turn, agent: str = "local") -> bool:
 
 
 # Turns that carry the conversation, from any agent.
-_TALK_ACTORS = {"user", "local_llm", "grok", "claude"}
+_TALK_ACTORS = {"user", "local_llm", *SESSION_ACTORS}
 _TALK_KINDS = {"message", "relay", "prompt"}
 
 
@@ -126,7 +128,7 @@ def _speaker(turn: Turn) -> str:
         return f"User to {handle}" if handle else "User"
     if turn.actor == "system":
         return f"Host, for {handle}" if handle else "Host"
-    names = {"local_llm": "local model", "grok": "Grok", "claude": "Claude"}
+    names = {"local_llm": "local model", **ACTOR_NAMES}
     return handle or names.get(turn.actor, turn.actor)
 
 
@@ -345,6 +347,7 @@ _DRAFT_LABELS = {
     "conclusion": "Prompt",
     "grok": "Note",
     "claude": "Note",
+    "gemini": "Note",
 }
 
 
@@ -358,7 +361,7 @@ def seed_draft(items: list[HistoryItem]) -> str:
     blocks: list[tuple[str, str]] = []
     for item in items:
         text = (item.content or "").strip()
-        if item.kind in {"grok", "claude"}:
+        if item.kind in SESSION_ACTORS:
             text = scrub_relay(text).strip()
         if not text:
             continue
@@ -390,7 +393,7 @@ def compose_selection_prompt(
     for item in items:
         label = item.kind
         content = item.content
-        if for_local and item.kind in {"grok", "claude"}:
+        if for_local and item.kind in SESSION_ACTORS:
             label = "note"
             content = scrub_relay(content)
         parts.append(f"[{label} {item.created_at}]\n{content}")
@@ -409,10 +412,8 @@ def build_history_items(
             kind = "question"
         elif turn.actor == "local_llm" and turn.kind == "message":
             kind = "answer"
-        elif turn.actor == "grok" and turn.kind in {"message", "verification", "refusal"}:
-            kind = "grok"
-        elif turn.actor == "claude" and turn.kind in {"message", "verification", "refusal"}:
-            kind = "claude"
+        elif turn.actor in SESSION_ACTORS and turn.kind in {"message", "verification", "refusal"}:
+            kind = turn.actor
         else:
             continue
         items.append(

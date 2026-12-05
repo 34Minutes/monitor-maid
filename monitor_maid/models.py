@@ -8,7 +8,11 @@ from typing import Any, Callable
 
 NO_SUBSTANTIAL = "No substantial discussion."
 
-ACTORS = ("user", "local_llm", "grok", "claude", "system")
+ACTORS = ("user", "local_llm", "grok", "claude", "gemini", "system")
+# Actors whose CLI keeps its own conversation (Grok Build, Claude Code, Gemini CLI).
+SESSION_ACTORS = frozenset({"grok", "claude", "gemini"})
+# Display names of those actors.
+ACTOR_NAMES = {"grok": "Grok", "claude": "Claude", "gemini": "Gemini"}
 EXECUTION_MODES = ("manual", "auto_n", "automatic")
 MODE_LABELS = {
     "manual": "Manual approval",
@@ -50,24 +54,20 @@ def display_actor(
         return f"@{meta['from']} → @{agent or meta.get('to') or 'local'}"
     if kind in {"review", "verification", "refusal"} and actor == "grok":
         return "Grok"
-    if actor in {"local_llm", "grok", "claude"} and agent and agent not in {"local", "grok", "claude"}:
+    if (actor == "local_llm" or actor in SESSION_ACTORS) and agent and agent != "local" and agent not in SESSION_ACTORS:
         return f"@{agent}"
-    if actor == "grok":
-        return "Grok"
-    if actor == "claude":
-        return "Claude"
+    if actor in ACTOR_NAMES:
+        return ACTOR_NAMES[actor]
     if actor == "user" and kind == "relay":
         return "You → local model"
     if actor == "user" and agent and agent != "local":
-        if agent == "grok":
-            return "You → Grok"
-        if agent == "claude":
-            return "You → Claude"
+        if agent in ACTOR_NAMES:
+            return f"You → {ACTOR_NAMES[agent]}"
         return f"You → @{agent}"
     if actor == "user" and not visible_to_local and not agent:
         channel = str(meta.get("channel") or "")
-        if channel == "claude":
-            return "You → Claude"
+        if channel in ACTOR_NAMES:
+            return f"You → {ACTOR_NAMES[channel]}"
         return "You → Grok"
     if actor == "user":
         return "You"

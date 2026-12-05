@@ -13,6 +13,7 @@ from typing import Any
 
 from monitor_maid.agents import BACKENDS, Agent, legacy_agent
 from monitor_maid.models import (
+    SESSION_ACTORS,
     CommandRecord,
     Prompt,
     ProcessRecord,
@@ -557,7 +558,7 @@ class Database:
         agent's reply never enters a stateless model's context.
         """
         if agent is None:
-            if actor in {"grok", "claude"}:
+            if actor in SESSION_ACTORS:
                 visible_to_local = False
             agent = legacy_agent(actor, visible_to_local, metadata)
         else:
@@ -635,7 +636,7 @@ class Database:
     def add_prompt(self, session_id: str, content: str, author: str = "local_llm") -> Prompt:
         now = utc_now()
         prompt_id = _new_id()
-        stored_author = author if author in {"local_llm", "grok", "claude"} else "local_llm"
+        stored_author = author if author == "local_llm" or author in SESSION_ACTORS else "local_llm"
         self._conn.execute(
             "INSERT INTO prompts (id, session_id, content, created_at, author) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -931,7 +932,7 @@ def _turn(row: sqlite3.Row) -> Turn:
 
 def _prompt(row: sqlite3.Row) -> Prompt:
     author = "local_llm"
-    if "author" in row.keys() and row["author"] in {"local_llm", "grok", "claude"}:
+    if "author" in row.keys() and (row["author"] == "local_llm" or row["author"] in SESSION_ACTORS):
         author = str(row["author"])
     return Prompt(
         id=row["id"],

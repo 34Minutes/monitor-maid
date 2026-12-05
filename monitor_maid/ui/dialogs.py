@@ -33,6 +33,7 @@ from monitor_maid.grok_build import GrokBuildError, grok_available, probe_grok, 
 from monitor_maid.context import build_history_items
 from monitor_maid.db import Database
 from monitor_maid.models import (
+    ACTOR_NAMES,
     MODE_LABELS,
     ApprovalRequest,
     ApprovalResult,
@@ -842,8 +843,8 @@ class NotesBrowser(QDialog):
                 preview = preview[:87] + "..."
             if item.kind == "summary":
                 label = "Summary"
-            elif item.actor == "grok":
-                label = "Prompt · Grok"
+            elif item.actor in ACTOR_NAMES:
+                label = f"Prompt · {ACTOR_NAMES[item.actor]}"
             else:
                 label = "Prompt"
             self.notes.addItem(QListWidgetItem(f"{label}   {when}   {preview}"))

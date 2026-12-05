@@ -4,7 +4,7 @@ Notes for picking this work up in a new session. Updated 2026-12-05.
 
 ## The goal
 
-One desktop app that connects several LLMs (local Ollama models, Claude Code, Grok Build), keeps
+One desktop app that connects several LLMs (local Ollama models, Claude Code, Grok Build, Gemini CLI), keeps
 every turn in a local SQLite database, and lets them work together. The chat is on the left; history,
 commands and the input boxes are on the right. One box per model.
 
@@ -26,7 +26,7 @@ Branch `agent-refactor`, not pushed, not merged to `main`.
 - `2e85679`: the agent refactor described below.
 - Uncommitted on 2026-12-05: real-model fixes, whole-session summaries, and the MCP server.
 
-124 tests pass.
+134 tests pass.
 
 **Tested against real models on 2026-12-05** (Claude `haiku`, Ollama `hermes-4-14b`), driven
 headlessly against a throwaway database. Both paths work end to end:
@@ -105,6 +105,38 @@ library only (no `mcp` dependency for PyInstaller). Tools: `delegate_to_local(ta
   Grok keeps its prompt and tools, less its default agent's small extras (system prompt 970 vs 1,108
   tokens, tool definitions 9,039 vs 9,701, no workflows block). Grok's default tool timeout is
   6,000 s. Checked with real Grok: two `delegate_to_local` calls, then `list_agents` on resume.
+
+## Gemini CLI (added 2026-12-05)
+
+`monitor_maid/gemini_build.py`, backend `gemini`, handle `@gemini`, models `auto`, `pro`, `flash`,
+`flash-lite` (`registry.GEMINI_MODELS`). Checked against Gemini CLI 0.72.0 (npm
+`@google/gemini-cli`, installed at `/opt/homebrew/bin/gemini`).
+
+- One process per turn: `gemini --skip-trust -p … --output-format stream-json --approval-mode
+  auto_edit|yolo --allowed-mcp-server-names maid|none [--resume|--session-id] [--model]`.
+  Without `--skip-trust` a headless run in an untrusted folder exits 55.
+- Sign-in: a personal Google account is refused ("This client is no longer supported for Gemini
+  Code Assist for individuals"). Only an API key works: `GEMINI_API_KEY` in `~/.zshrc`, read
+  through the login-shell environment. The free tier's daily quota ran out on `flash` after two
+  small runs; `flash-lite` kept working. A trivial prompt costs about 8–9k input tokens.
+- The app's own Gemini home, `<data dir>/gemini-home` (`GEMINI_CLI_HOME`), so `~/.gemini` is left
+  alone. Its settings.json (rewritten by `ensure_home`) copies the user's auth type (not
+  `oauth-personal`) and names the maid server as `httpUrl: ${MAID_MCP_URL}` with a
+  `Bearer ${MAID_MCP_TOKEN}` header, `trust: true`; Gemini expands `${VAR}` in settings. Each run
+  passes the URL and its token in the environment. `GEMINI_CLI_SYSTEM_SETTINGS_PATH` cannot be used
+  per run: Gemini skips it unless its folder is owned by root.
+- stream-json: `init` (`session_id`), `message` (`role`, `content`, `delta`; the user prompt is
+  echoed, skipped), `tool_use` (`tool_name`), `tool_result`, `error`, `result` (`status`,
+  `error.message`). Stderr is retry traces and colour warnings, shown only on failure.
+- Sessions: `<home>/.gemini/projects.json` maps the folder to a name; files are
+  `<home>/.gemini/tmp/<name>/chats/session-*.jsonl`, first line `{"sessionId", "startTime"}`.
+  Resume, export and delete in the box menu read these.
+- MCP tool names appear as `mcp_maid_<tool>`; Gemini adds `wait_for_previous` to arguments and may
+  call tools in parallel (the app queues them).
+- Real run on 2026-12-05 (`flash-lite` + `hermes-4-14b`): Gemini called `delegate_to_local`, local
+  read the file after approval, Gemini answered. 2 hops, one Gemini run.
+- `models.SESSION_ACTORS`, `models.ACTOR_NAMES` and `agents.SESSION_BACKENDS` replace the old
+  `{"grok", "claude"}` sets; add a new CLI backend there.
 
 ## Ollama context (`num_ctx`)
 

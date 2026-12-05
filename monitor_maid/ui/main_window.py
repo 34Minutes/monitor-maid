@@ -30,6 +30,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from monitor_maid.agents import SESSION_BACKENDS
+from monitor_maid.gemini_build import (
+    GeminiBuildError,
+    gemini_available,
+)
+from monitor_maid.gemini_build import delete_session as delete_gemini_session
+from monitor_maid.gemini_build import export_session as export_gemini_session
+from monitor_maid.gemini_build import list_sessions as list_gemini_sessions
 from monitor_maid.claude_build import (
     ClaudeBuildError,
     delete_session as delete_claude_session,
@@ -223,6 +231,7 @@ class MainWindow(QMainWindow):
             ("dotLocal", "● Local model"),
             ("dotGrok", "● Grok (hidden from local)"),
             ("dotClaude", "● Claude (hidden from local)"),
+            ("dotGemini", "● Gemini (hidden from local)"),
             ("dotHost", "● Host"),
         ):
             dot = QLabel(text)
@@ -1223,19 +1232,10 @@ class MainWindow(QMainWindow):
             return
         if not self._ensure_wrapper_open():
             return
-        if model.backend == "grok" and not grok_available():
-            self.status_label.setText(
-                "grok was not found on PATH. Install Grok Build, then try again."
-            )
+        missing = _missing_cli(model.backend)
+        if missing:
+            self.status_label.setText(missing)
             return
-        if model.backend == "claude":
-            from monitor_maid.claude_build import claude_available
-
-            if not claude_available():
-                self.status_label.setText(
-                    "claude was not found on PATH. Install Claude Code, then try again."
-                )
-                return
         lane = self.composer.lanes[index]
         session = self.orchestrator.current()
         assert session is not None
@@ -1286,19 +1286,10 @@ class MainWindow(QMainWindow):
             self.composer.focus_lane(index)
             self._reload_details()
             return
-        if model.backend == "grok" and not grok_available():
-            self.status_label.setText(
-                "grok was not found on PATH. Install Grok Build, then try again."
-            )
+        missing = _missing_cli(model.backend)
+        if missing:
+            self.status_label.setText(missing)
             return
-        if model.backend == "claude":
-            from monitor_maid.claude_build import claude_available
-
-            if not claude_available():
-                self.status_label.setText(
-                    "claude was not found on PATH. Install Claude Code, then try again."
-                )
-                return
         if not self._ensure_wrapper_open():
             return
         session = self.orchestrator.current()
@@ -1307,6 +1298,13 @@ class MainWindow(QMainWindow):
         if model.backend == "grok":
             loader = list_grok_sessions
             title = "Resume Grok"
+        elif model.backend == "gemini":
+            home = self.orchestrator.gemini_home()
+
+            def loader(folder: str):
+                return list_gemini_sessions(folder, home=home)
+
+            title = "Resume Gemini"
         else:
             loader = list_claude_sessions
             title = "Resume Claude"
@@ -1448,19 +1446,10 @@ class MainWindow(QMainWindow):
 
     def _arm_lane(self, index: int, model: RegisteredModel) -> bool:
         """Start this box on model without closing the wrapper session."""
-        if model.backend == "grok" and not grok_available():
-            self.status_label.setText(
-                "grok was not found on PATH. Install Grok Build, then try again."
-            )
+        missing = _missing_cli(model.backend)
+        if missing:
+            self.status_label.setText(missing)
             return False
-        if model.backend == "claude":
-            from monitor_maid.claude_build import claude_available
-
-            if not claude_available():
-                self.status_label.setText(
-                    "claude was not found on PATH. Install Claude Code, then try again."
-                )
-                return False
         lane = self.composer.lanes[index]
         self._note_closed_model_session(index, lane.binding)
         if model.backend == "ollama":
@@ -1663,7 +1652,7 @@ class MainWindow(QMainWindow):
 
     def _export_lane(self, index: int) -> None:
         model = self.composer.model_at(index)
-        if model is None or model.backend not in {"grok", "claude"}:
+        if model is None or model.backend not in SESSION_BACKENDS:
             return
         lane = self.composer.lanes[index]
         session = self.orchestrator.current()
@@ -1691,15 +1680,18 @@ class MainWindow(QMainWindow):
             self.status_label.setText("That file already exists. Choose a new name.")
             return
         backend = model.backend
+        gemini_home = self.orchestrator.gemini_home() if backend == "gemini" else None
         self.status_label.setText(f"Exporting the {model.label} session…")
 
         def work() -> None:
             try:
                 if backend == "claude":
                     export_claude_session(session_id.strip(), target, cwd=cwd)
+                elif backend == "gemini":
+                    export_gemini_session(session_id.strip(), target, cwd=cwd, home=gemini_home)
                 else:
                     export_session(session_id.strip(), target, cwd=cwd)
-            except (GrokBuildError, ClaudeBuildError) as exc:
+            except (GrokBuildError, ClaudeBuildError, GeminiBuildError) as exc:
                 self._grok_job_done.emit(str(exc), False)
                 return
             self._grok_job_done.emit(f"Exported {target}", True)
@@ -1708,7 +1700,7 @@ class MainWindow(QMainWindow):
 
     def _delete_lane(self, index: int) -> None:
         model = self.composer.model_at(index)
-        if model is None or model.backend not in {"grok", "claude"}:
+        if model is None or model.backend not in SESSION_BACKENDS:
             return
         lane = self.composer.lanes[index]
         session = self.orchestrator.current()
@@ -1731,15 +1723,18 @@ class MainWindow(QMainWindow):
         if confirm != QMessageBox.StandardButton.Yes:
             return
         backend = model.backend
+        gemini_home = self.orchestrator.gemini_home() if backend == "gemini" else None
         self.status_label.setText(f"Deleting the {model.label} session…")
 
         def work() -> None:
             try:
                 if backend == "claude":
                     delete_claude_session(session_id, cwd=cwd)
+                elif backend == "gemini":
+                    delete_gemini_session(session_id, cwd=cwd, home=gemini_home)
                 else:
                     delete_session(session_id, cwd=cwd)
-            except (GrokBuildError, ClaudeBuildError) as exc:
+            except (GrokBuildError, ClaudeBuildError, GeminiBuildError) as exc:
                 self._grok_job_done.emit(str(exc), False)
                 return
             self._grok_job_done.emit(f"Deleted {backend} session {session_id}", True)
@@ -1775,10 +1770,10 @@ class MainWindow(QMainWindow):
         if (
             lane is None
             or model is None
-            or model.backend not in {"grok", "claude"}
+            or model.backend not in SESSION_BACKENDS
             or not (lane.binding.bound or lane.binding.pending_session_id)
         ):
-            self.status_label.setText("Start or resume Grok or Claude in this box first.")
+            self.status_label.setText("Start or resume Grok, Claude or Gemini in this box first.")
             return
         if model.backend == "grok":
             self._save_grok_config(lane, model.model)
@@ -1982,6 +1977,23 @@ class MainWindow(QMainWindow):
         self.orchestrator.mark_clean_exit()
         self._quit_done = True
         QTimer.singleShot(0, self.close)
+
+
+def _missing_cli(backend: str) -> str:
+    """Why a CLI backend cannot start, or an empty string when it can."""
+    if backend == "grok" and not grok_available():
+        return "grok was not found on PATH. Install Grok Build, then try again."
+    if backend == "claude":
+        from monitor_maid.claude_build import claude_available
+
+        if not claude_available():
+            return "claude was not found on PATH. Install Claude Code, then try again."
+    if backend == "gemini" and not gemini_available():
+        return (
+            "gemini was not found on PATH. Install Gemini CLI "
+            "(npm install -g @google/gemini-cli), then try again."
+        )
+    return ""
 
 
 def _write(path: str, text: str) -> None:

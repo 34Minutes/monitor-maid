@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from monitor_maid.agents import SESSION_BACKENDS
 from monitor_maid.registry import RegisteredModel
 
 MAX_LANES = 3
@@ -184,7 +185,7 @@ class InputLane(QWidget):
         self.session_menu.addAction("End session", lambda: self.action.emit("end"))
         self.session_menu.addAction("Session details", lambda: self.action.emit("details"))
         backend = key.split(":", 1)[0]
-        if backend in {"grok", "claude"}:
+        if backend in SESSION_BACKENDS:
             self.session_menu.addSeparator()
             self.session_menu.addAction(
                 "Delegate to local",
