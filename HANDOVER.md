@@ -20,11 +20,19 @@ The user prefers to stay in Python with PyQt6.
 
 ## Where things stand
 
-Branch `agent-refactor`, not pushed, not merged to `main`.
+Everything is on `main` and pushed to origin (`518d8f1`, 2026-12-05). The `agent-refactor`
+branch was fast-forwarded into `main`; it is still there locally, never pushed, and can be deleted.
+Work on `main` or a new branch from it.
+
+`/Applications/Monitor Maid.app` was rebuilt from `518d8f1` with `scripts/build-deploy-local.sh`
+(builds with PyInstaller, quits the app normally, replaces the bundle, smoke-tests it, and checks
+that Application Support was not touched).
 
 - `96bd726`: checkpoint of the earlier Claude Code work (per-box model registry, `claude_build.py`).
 - `2e85679`: the agent refactor described below.
-- Uncommitted on 2026-12-05: real-model fixes, whole-session summaries, and the MCP server.
+- Then: real-model fixes, whole-session summaries, the MCP server (Claude and Grok), Ollama
+  `num_ctx` and chat trimming, restoring agents into boxes, reporting rejected and blocked
+  commands back (`d8781e5`), and the Gemini CLI backend (`518d8f1`).
 
 134 tests pass.
 
