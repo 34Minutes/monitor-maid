@@ -113,6 +113,10 @@ class InputLane(QWidget):
         super().__init__()
         self.index = index
         self.binding = LaneBinding()
+        # A restored model that is not in the menu yet, such as a named Grok
+        # model before `grok models` answers. Cleared when it appears or the
+        # person picks a model.
+        self.wanted_key = ""
         self.setObjectName(f"lane{index}")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -167,6 +171,7 @@ class InputLane(QWidget):
         return str(value) if value else ""
 
     def _model_picked(self, _index: int) -> None:
+        self.wanted_key = ""
         key = self.model_key()
         self._rebuild_menu(key)
         self._apply_placeholder()
@@ -309,8 +314,9 @@ class Composer(QFrame):
     def set_models(self, models: list[RegisteredModel]) -> None:
         self._models = list(models)
         for lane in self.lanes:
-            # A box bound to a model keeps it, even if an earlier list lacked it.
-            self._fill_lane(lane, prefer_key=lane.binding.model_key or lane.model_key())
+            self._fill_lane(lane, prefer_key=lane.wanted_key or lane.model_key())
+            if lane.wanted_key and lane.model_key() == lane.wanted_key:
+                lane.wanted_key = ""
 
     def show_model(self, index: int, key: str) -> None:
         """Show key in a box's model menu without reporting a change of model."""
@@ -318,6 +324,7 @@ class Composer(QFrame):
             return
         lane = self.lanes[index]
         found = self._preferred_index(lane.model, key)
+        lane.wanted_key = "" if lane.model.itemData(found) == key else key
         lane.model.blockSignals(True)
         if found >= 0:
             lane.model.setCurrentIndex(found)
