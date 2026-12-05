@@ -1,6 +1,8 @@
 # Monitor Maid
 
-A desktop session around a local [Ollama](https://ollama.com) model. Every turn is stored in SQLite. The model can ask the app to run a host command, and the default is that nothing runs until you approve it. Grok is a headless [Grok Build](https://docs.x.ai) session started with the `grok` command. The Grok window stays closed. The local model does not see that session.
+A desktop session around a local [Ollama](https://ollama.com) model. Every turn is stored in SQLite. The model can ask the app to run a host command, and the default is that nothing runs until you approve it. Grok Build, Claude Code and Gemini CLI can join the same session as headless CLI runs (`grok`, `claude`, `gemini`); their windows stay closed. The local model does not see their sessions.
+
+The point is cost: the paid models hand work a local model can do (reading and summarising files, searching, running commands) to the free local model, and spend paid tokens only on judgement. See [Agents and hand-offs](#agents-and-hand-offs) and [Tools for Claude, Grok and Gemini](#tools-for-claude-grok-and-gemini).
 
 ## Setup
 
@@ -28,6 +30,22 @@ grok login
 ```
 
 The app does not call the xAI HTTP API. A headless run can also use `XAI_API_KEY` in the environment, which the `grok` command reads itself. Choose the working directory, session, and model from the Grok menu. See [Grok Build sessions](#grok-build-sessions).
+
+Claude is optional. Install [Claude Code](https://claude.com/claude-code) so `claude` is on `PATH`, and sign in by running `claude` once. The model menu offers `sonnet`, `opus`, `haiku` and `fable`.
+
+Gemini is optional. Install Gemini CLI:
+
+```bash
+npm install -g @google/gemini-cli
+```
+
+Gemini needs an API key from Google AI Studio (aistudio.google.com, **Get API key**). Signing in with a personal Google account does not work: Gemini CLI refuses it ("no longer supported for Gemini Code Assist for individuals"). Put the key in your shell profile so the app, which reads your login-shell environment, picks it up:
+
+```bash
+export GEMINI_API_KEY=your-key
+```
+
+The model menu offers `auto`, `pro`, `flash` and `flash-lite`. The free tier's daily quota is small, and every Gemini run sends about 8–9k tokens of Gemini's own instructions; `flash-lite` lasts longest. The app gives Gemini its own config folder (`gemini-home` in the data folder), so your `~/.gemini` settings and sessions are not used or changed.
 
 Run the app from a checkout:
 
@@ -70,7 +88,7 @@ Set `MONITOR_MAID_DATA_DIR` to use a different folder.
 
 ## Sessions
 
-Each session has a UUID. Turns are stored with an actor: `user`, `local_llm`, `grok`, or `system` (host results and notices).
+Each session has a UUID. Turns are stored with an actor: `user`, `local_llm`, `grok`, `claude`, `gemini`, or `system` (host results and notices). Each turn also names the agent it belongs to (see [Agents and hand-offs](#agents-and-hand-offs)).
 
 The window opens with no local session. **New Local** asks for a working folder that already exists, and for the Ollama model. Host commands for that session run in the folder, and the local model is told that path. The folder you used last is the default. **New Grok** starts a new Grok Build session. **Reopen Grok** resumes one that already exists. Both keep the Grok window closed. After the last local session is deleted, the window stays empty until you start another.
 
@@ -172,9 +190,11 @@ The Grok box is always there. Type in it when you want Grok's view without addin
 
 ## Agents and hand-offs
 
-Every model in a session is an **agent** with a handle: `local` for the first Ollama box, `claude` and `grok` for those, and `local2`, `claude2` … when two boxes use the same kind. The handle is shown at the left of each box. It stays when you change the model behind it, so switching the local model keeps that agent's conversation. Agents are stored on the wrapper session, so a model can hand work to an agent that has no box open.
+Every model in a session is an **agent** with a handle: `local` for the first Ollama box, `grok`, `claude` and `gemini` for those, and `local2`, `claude2` … when two boxes use the same kind. The handle is shown at the left of each box. It stays when you change the model behind it, so switching the local model keeps that agent's conversation. Agents are stored on the wrapper session, so a model can hand work to an agent that has no box open.
 
-Ollama agents are rebuilt from their own turns on every call. Each agent sees only the turns addressed to it, its own replies, and the results of its own commands. Grok and Claude keep their own history in their CLI session, so the app sends them only the new message. The first message to a new Grok or Claude session starts with a short note listing the other agents and how to address them.
+Ollama agents are rebuilt from their own turns on every call. Each agent sees only the turns addressed to it, its own replies, and the results of its own commands. Grok, Claude and Gemini keep their own history in their CLI session, so the app sends them only the new message. The first message to a new Grok, Claude or Gemini session starts with a short note listing the other agents and how to address them.
+
+A box's Session menu starts, resumes, exports and deletes that model's CLI session. Reopening a wrapper session puts the agents it used back into the boxes.
 
 Any agent can hand a task to another with a closed fence:
 
@@ -186,7 +206,9 @@ Read README.md and list the section headings.
 
 The app delivers the task. A local model is not told who wrote it. When the receiver has finished, including any host commands it asked for, its reply and a report of the commands go back to the sender. Write `maid-to:local noreply` when the sender does not need the outcome. `maid-to-local` still works and means `maid-to:local`. An unclosed fence or an unknown handle is not sent, and the transcript says so.
 
-When an agent asks for host commands, the results go back to that agent so it can continue. A local model sees them in its own turns. Grok or Claude receives a report. A generic ` ```bash ` fence from Grok or Claude is treated as an example, not a request. Only `maid-exec` counts.
+When an agent asks for host commands, the results go back to that agent so it can continue. A local model sees them in its own turns. Grok, Claude or Gemini receives a report. A command you reject, or one the rules block, is reported back too, marked `not run`, so the agent does not wait on output that will never come. A generic ` ```bash ` fence from Grok, Claude or Gemini is treated as an example, not a request. Only `maid-exec` counts.
+
+The report sent back to a model that delegated keeps only the start of each command's output (300 characters), because the paid model pays for every character it reads. Anything a local model writes after its last `maid-exec` fence is dropped, so a guess made before the file was read does not stay in its context.
 
 **Hand-offs** on the toolbar control every delivery from one model to another: a task, host results sent back, and an outcome returned to the sender. N is the budget for one message you send, and it starts again at 0 with your next message.
 
@@ -197,6 +219,22 @@ When an agent asks for host commands, the results go back to that agent so it ca
 | Fully automatic | Hand-offs run on their own and stop after 25, so two models cannot pass work back and forth without end. |
 
 Command approval is still the Run control. It is separate from hand-offs.
+
+## Tools for Claude, Grok and Gemini
+
+The app runs a small MCP server on `127.0.0.1` (random port) and gives each Claude, Grok and Gemini run its tools:
+
+| Tool | What it does |
+| --- | --- |
+| `delegate_to_local(task, agent)` | Hands a task to a local model (`agent` is optional, default `local`) and returns its answer inside the same run. |
+| `run_on_host(op, …)` | Runs one host command through the same approval rules as `maid-exec`. |
+| `list_agents()` | Lists the agents in the session. |
+
+Each run gets its own token, revoked when the run ends. Every tool call is a hand-off and counts against the same budget. During a tool call, work can only go to local models. The fences still work, and are what models without tools use.
+
+How each CLI is given the server: Claude gets `--mcp-config`; Grok gets an agent file passed with `--agent` (a temporary file, readable only by you); Gemini reads it from the app's Gemini settings, which take the address and token from the run's environment. Set `MONITOR_MAID_NO_MCP=1` to turn the tools off.
+
+Ollama's context size is set per model (Settings, **Ollama context (tokens)**, 0 = automatic), and long local chats are trimmed to fit it, keeping the system prompt and the newest messages.
 
 ## History selection
 
@@ -269,4 +307,10 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests cover the denylist, actor isolation, shutdown decisions, the instruction parser, export, the grok command builder, and a headless window close. They do not need a running Ollama or a signed-in grok. A fake `grok` binary covers the session list and streaming output.
+On macOS without a display, run them offscreen:
+
+```bash
+QT_QPA_PLATFORM=offscreen pytest -q
+```
+
+The tests cover the denylist, actor isolation, shutdown decisions, the instruction parser, export, the grok, claude and gemini command builders and stream parsers, the MCP server and tool calls nested in a run, hand-offs, and a headless window close. They do not need a running Ollama or a signed-in CLI. Fake binaries cover session lists and streaming output. `HANDOVER.md` has notes for picking the work up, including how to test against real models.
