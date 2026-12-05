@@ -20,6 +20,8 @@ def qapp():
 
 def test_picking_another_local_model_changes_the_box(tmp_path, qapp, monkeypatch):
     monkeypatch.setattr(MainWindow, "_consider_model_switch", lambda self, model: None)
+    # The real model list would replace the names this test sets, whenever it arrives.
+    monkeypatch.setattr(MainWindow, "_refresh_model_list", lambda self: None)
     db = Database(tmp_path / "maid.db")
     db.migrate()
     window = MainWindow(db)

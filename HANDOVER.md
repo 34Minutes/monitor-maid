@@ -26,7 +26,7 @@ Branch `agent-refactor`, not pushed, not merged to `main`.
 - `2e85679`: the agent refactor described below.
 - Uncommitted on 2026-12-05: real-model fixes, whole-session summaries, and the MCP server.
 
-119 tests pass.
+122 tests pass.
 
 **Tested against real models on 2026-12-05** (Claude `haiku`, Ollama `hermes-4-14b`), driven
 headlessly against a throwaway database. Both paths work end to end:
@@ -79,11 +79,11 @@ only in that one-off call; summary turns are never part of its chat.
 
 `monitor_maid/mcp_server.py`: the streamable HTTP transport of MCP with JSON responses, standard
 library only (no `mcp` dependency for PyInstaller). Tools: `delegate_to_local(task, agent)`,
-`run_on_host(op, ...)`, `list_agents()`. Fences stay for Grok and for models without tools.
+`run_on_host(op, ...)`, `list_agents()`, for Claude and Grok. Fences stay for models without tools.
 
 - Started on the first Claude run (`Orchestrator._ensure_mcp`), on `127.0.0.1`, random port. Each
   Claude run gets its own bearer token naming its session and handle; it is revoked when the run
-  ends. Set `MONITOR_MAID_NO_MCP=1` to turn it off.
+  ends. Set `MONITOR_MAID_NO_MCP=1` to turn it off for both.
 - Claude runs get `--mcp-config <inline JSON>`, `--allowedTools mcp__maid__…` (comma-separated)
   and `MCP_TOOL_TIMEOUT` of 30 minutes. Checked against Claude Code 2.1.332; the docs site was
   unreachable, so this was confirmed by running it.
@@ -96,6 +96,14 @@ library only (no `mcp` dependency for PyInstaller). Tools: `delegate_to_local(ta
   `tool` hop, then the normal approval path. During a tool call, routes may only go to local models.
 - The result is also stored as a `host_report` turn for the caller, which keeps it out of
   `_unseen_results`.
+- Grok (1.0.92) gets the tools too. It has no per-run MCP flag; `GROK_CONFIG` does not take
+  `mcp_servers` (and a settings cache can skip the overlay), and it ignores `.mcp.json` in this
+  setup. What works: an agent file passed with `--agent`, whose frontmatter lists the server
+  (`mcp_server.write_grok_agent`, a 0600 temp file deleted when the run ends). The `mcpServers`
+  frontmatter must be a list (`- maid: {type, url, headers}`); a mapping is rejected. With no body,
+  Grok keeps its prompt and tools, less its default agent's small extras (system prompt 970 vs 1,108
+  tokens, tool definitions 9,039 vs 9,701, no workflows block). Grok's default tool timeout is
+  6,000 s. Checked with real Grok: two `delegate_to_local` calls, then `list_agents` on resume.
 
 ## Ollama context (`num_ctx`)
 
@@ -135,8 +143,9 @@ database both sessions came back with `opus` and their Claude and Grok sessions.
 
 ## Known gaps
 
-- Grok has `grok mcp add`, but it writes to `~/.grok/config.toml` and has no per-run flag. Grok
-  still uses fences.
+- A rejected or blocked command is not reported back to the agent that asked for it: a results step
+  is sent only when something ran. In a real Grok run the local model's turn then ended with
+  nothing useful, and Grok had to delegate again.
 - No setting in the UI for the MCP tools; only the environment variable.
 - A tool call longer than a few minutes (slow approvals) has not been tried against real Claude.
 - "Create prompt with Grok" and command review still use `grok-build.json` (`_grok_config_spec`).

@@ -5,7 +5,7 @@ JSON responses only. It is the small part of the protocol a tool server
 needs: initialize, ping, tools/list and tools/call. Standard library only,
 so the packaged app needs no new dependency.
 
-Each Claude run gets its own bearer token. The token says which session and
+Each Claude or Grok run gets its own bearer token. The token says which session and
 which agent is calling, and it stops working when the run ends.
 
 Tool calls arrive on HTTP threads. They are handed to a callback, which must
@@ -16,11 +16,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import secrets
+import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 log = logging.getLogger("monitor_maid.mcp")
 
@@ -209,6 +212,36 @@ class McpServer:
                 },
             )
         return _error(msg_id, -32601, f"Method not found: {method}")
+
+
+def grok_agent_definition(server: "McpServer", token: str) -> str:
+    """A Grok agent file that adds the maid server to one run.
+
+    Grok has no per-run MCP flag, and its GROK_CONFIG overlay does not take
+    MCP servers. An agent definition passed with --agent does. With no body,
+    Grok keeps its own prompt and tools, less a few hundred tokens of its
+    default agent's extras (checked with grok 1.0.92).
+    """
+    return (
+        "---\n"
+        "name: maid\n"
+        "description: Grok running inside Monitor Maid\n"
+        "mcpServers:\n"
+        f"  - {SERVER_NAME}:\n"
+        "      type: http\n"
+        f"      url: {server.url}\n"
+        "      headers:\n"
+        f"        Authorization: Bearer {token}\n"
+        "---\n"
+    )
+
+
+def write_grok_agent(server: "McpServer", token: str) -> Path:
+    """Write the agent file for one run. Only this user can read it; the caller deletes it."""
+    handle, path = tempfile.mkstemp(prefix="maid-grok-", suffix=".md")
+    with os.fdopen(handle, "w", encoding="utf-8") as stream:
+        stream.write(grok_agent_definition(server, token))
+    return Path(path)
 
 
 def _result(msg_id, result: dict) -> dict:

@@ -72,7 +72,14 @@ from monitor_maid.models import (
     Session,
     Step,
 )
-from monitor_maid.mcp_server import SERVER_NAME, TOOL_NAMES, Caller, McpServer, ToolResult
+from monitor_maid.mcp_server import (
+    SERVER_NAME,
+    TOOL_NAMES,
+    Caller,
+    McpServer,
+    ToolResult,
+    write_grok_agent,
+)
 from monitor_maid.ollama_client import OllamaClient, OllamaError
 from monitor_maid.prompts import (
     delegate_ask,
@@ -949,6 +956,7 @@ class Orchestrator(QObject):
         new_id = None if resume else (agent.pending_id or None)
         model = agent.model.strip() or None
         token = None
+        agent_file = None
         if agent.backend == "claude":
             spec = ClaudeSpec(
                 cwd=cwd,
@@ -980,6 +988,18 @@ class Orchestrator(QObject):
                 always_approve=agent.always_approve,
                 output_format="streaming-json",
             )
+            server = self._ensure_mcp()
+            if server is not None:
+                token = server.issue(Caller(sid, agent.handle))
+                try:
+                    agent_file = write_grok_agent(server, token)
+                except OSError as exc:
+                    log.warning("Grok runs without the maid tools: %s", exc)
+                    server.revoke(token)
+                    token = None
+                else:
+                    spec.extra_args = ["--agent", str(agent_file)]
+                    self._live_runs.add((sid, agent.handle))
             runner = run_prompt
         label = BACKENDS[agent.backend].label
         self.status_message.emit(f"{label} (@{agent.handle}) is running…")
@@ -995,6 +1015,8 @@ class Orchestrator(QObject):
         def run_over() -> None:
             if token is not None and self.mcp is not None:
                 self.mcp.revoke(token)
+            if agent_file is not None:
+                agent_file.unlink(missing_ok=True)
             self._live_runs.discard((sid, agent.handle))
 
         def ok(result) -> None:
@@ -1039,7 +1061,7 @@ class Orchestrator(QObject):
                 for other in self.db.list_agents(sid)
                 if other.handle != agent.handle
             ]
-            tools = agent.backend == "claude" and self._ensure_mcp() is not None
+            tools = self._ensure_mcp() is not None
             parts.append(routing_preamble(agent.handle, others, tools=tools))
         if step.kind == "message":
             unseen = self._unseen_results(sid, agent.handle)

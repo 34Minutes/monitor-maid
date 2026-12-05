@@ -260,3 +260,42 @@ def test_local_chat_is_trimmed_to_its_context(tmp_path, qapp, monkeypatch):
     assert any("to fit a 2048-token context" in text for text in statuses)
     orc.stop_mcp()
     db.close()
+
+
+def test_grok_runs_get_the_tools_through_an_agent_file(tmp_path, qapp, monkeypatch):
+    import re
+    from pathlib import Path
+
+    from monitor_maid.grok_build import RunResult as GrokResult
+
+    monkeypatch.setattr("monitor_maid.orchestrator.grok_available", lambda: True)
+    db, orc, _hooks = _orchestrator(tmp_path)
+    orc.ensure_agent("grok", "grok", "grok-4.7")
+    seen = {}
+
+    def fake_grok(spec, on_update=None):
+        path = Path(spec.extra_args[spec.extra_args.index("--agent") + 1])
+        text = path.read_text()
+        seen["mode"] = path.stat().st_mode & 0o777
+        seen["path"] = path
+        url = re.search(r"url: (\S+)", text).group(1)
+        token = re.search(r"Authorization: (Bearer \S+)", text).group(1)
+        reply = httpx.post(url, headers={"Authorization": token}, timeout=30, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list_agents", "arguments": {}}})
+        seen["result"] = reply.json()["result"]
+        seen["prompt"] = spec.prompt
+        return GrokResult(0, "grok-session", "done", "done", "")
+
+    monkeypatch.setattr("monitor_maid.orchestrator.run_prompt", fake_grok)
+    assert orc.send("grok", "Who is here?")
+    _wait_idle(orc, qapp)
+
+    assert seen["result"]["isError"] is False
+    assert "@grok" in seen["result"]["content"][0]["text"]
+    assert seen["mode"] == 0o600
+    assert not seen["path"].exists()  # removed when the run ended
+    assert "delegate_to_local" in seen["prompt"]
+    assert orc._live_runs == set()
+    orc.stop_mcp()
+    db.close()
