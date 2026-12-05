@@ -24,7 +24,7 @@ from monitor_maid.prompts import (
 
 
 def is_local_context(turn: Turn) -> bool:
-    return bool(turn.visible_to_local) and turn.actor != "grok"
+    return bool(turn.visible_to_local) and turn.actor not in {"grok", "claude"}
 
 
 def shutdown_plan(turns: list[Turn]) -> str:
@@ -216,6 +216,7 @@ _DRAFT_LABELS = {
     "prompt": "Prompt",
     "conclusion": "Prompt",
     "grok": "Note",
+    "claude": "Note",
 }
 
 
@@ -229,7 +230,7 @@ def seed_draft(items: list[HistoryItem]) -> str:
     blocks: list[tuple[str, str]] = []
     for item in items:
         text = (item.content or "").strip()
-        if item.kind == "grok":
+        if item.kind in {"grok", "claude"}:
             text = scrub_relay(text).strip()
         if not text:
             continue
@@ -261,7 +262,7 @@ def compose_selection_prompt(
     for item in items:
         label = item.kind
         content = item.content
-        if for_local and item.kind == "grok":
+        if for_local and item.kind in {"grok", "claude"}:
             label = "note"
             content = scrub_relay(content)
         parts.append(f"[{label} {item.created_at}]\n{content}")
@@ -282,6 +283,8 @@ def build_history_items(
             kind = "answer"
         elif turn.actor == "grok" and turn.kind in {"message", "verification", "refusal"}:
             kind = "grok"
+        elif turn.actor == "claude" and turn.kind in {"message", "verification", "refusal"}:
+            kind = "claude"
         else:
             continue
         items.append(

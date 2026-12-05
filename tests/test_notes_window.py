@@ -173,6 +173,10 @@ def test_session_menu_stores_a_short_note_without_closing(tmp_path, qapp):
         "View prompt",
         "",
         "New session from checked items",
+        "",
+        "New session…",
+        "Reopen session",
+        "End session",
     ]
     assert window.rename_button.text() == "Rename"
     assert window.history.table.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu

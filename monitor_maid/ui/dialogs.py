@@ -525,7 +525,7 @@ class LocalSessionDialog(QDialog):
         layout = QVBoxLayout(self)
         text = QLabel(
             "Host commands in this session run in this folder, and the local model is told that path. "
-            "Grok Build keeps its own directory, chosen from the Grok menu."
+            "The folder belongs to the wrapper session."
         )
         text.setWordWrap(True)
         layout.addWidget(text)

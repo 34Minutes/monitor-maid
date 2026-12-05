@@ -146,16 +146,17 @@ def test_model_list_sits_left_of_session_and_a_choice_loads_that_model(tmp_path,
     window.orchestrator.new_session()
     for _ in range(50):
         qapp.processEvents()
-        if window.model_combo.findText("arete-27b:latest") >= 0:
+        if window.model_combo.findText("Ollama · arete-27b:latest") >= 0:
             break
-    strip = window.model_combo.parentWidget()
+        QTest.qWait(20)
+    strip = window.session_combo.parentWidget()
     row = strip.layout().itemAt(0).layout()
     labels = []
-    for index in range(4):
+    for index in range(2):
         widget = row.itemAt(index).widget()
         labels.append(widget.text() if isinstance(widget, QLabel) else widget.objectName())
-    assert labels == ["Model", "modelCombo", "Session", "sessionCombo"]
-    index = window.model_combo.findText("arete-27b:latest")
+    assert labels == ["Session", "sessionCombo"]
+    index = window.model_combo.findText("Ollama · arete-27b:latest")
     assert index >= 0
     window.model_combo.setCurrentIndex(index)
     window._model_activated(index)

@@ -1,9 +1,10 @@
-"""Main window: transcript, dual composer, history, and session controls."""
+"""Main window: transcript on the left, wrapper history and input lanes on the right."""
 
 from __future__ import annotations
 
 import os
 import threading
+import uuid
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
@@ -29,12 +30,21 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from monitor_maid.claude_build import (
+    ClaudeBuildError,
+    delete_session as delete_claude_session,
+    export_session as export_claude_session,
+    list_sessions as list_claude_sessions,
+)
 from monitor_maid.config import Settings
 from monitor_maid.grok_build import (
+    GrokBuildConfig,
     GrokBuildError,
     delete_session,
     export_session,
     grok_available,
+    list_models as list_grok_models,
+    list_sessions as list_grok_sessions,
     load_config,
     save_config,
 )
@@ -45,12 +55,13 @@ from monitor_maid.models import MODE_LABELS, HistoryItem
 from monitor_maid.ollama_client import OllamaClient, OllamaError, apply_model_switch, same_model
 from monitor_maid.orchestrator import Orchestrator
 from monitor_maid.paths import process_log_dir
+from monitor_maid.registry import RegisteredModel, build_registry, model_by_key
+from monitor_maid.ui.agent_dialog import AgentResumeDialog, WrapperSessionDialog
 from monitor_maid.ui.command_log import CommandLog
-from monitor_maid.ui.composer import Composer
+from monitor_maid.ui.composer import Composer, LaneBinding
 from monitor_maid.ui.dialogs import (
     AskDialog,
     EndSessionDialog,
-    LocalSessionDialog,
     NoteDialog,
     NotesBrowser,
     RecoveryDialog,
@@ -59,28 +70,11 @@ from monitor_maid.ui.dialogs import (
     model_choices,
     seed_button_label,
 )
-from monitor_maid.ui.grok_dialog import GrokSessionDialog
 from monitor_maid.ui.history_panel import HistoryPanel
+from monitor_maid.ui.model_session_dialog import ModelSessionDialog
+from monitor_maid.ui.session_details import SessionDetails
 from monitor_maid.ui.hooks import WindowHooks
 from monitor_maid.ui.transcript import ChatSearchBar, TranscriptView
-
-
-class ModelCombo(QComboBox):
-    """Model list. Opening it asks Ollama for `ollama list` again."""
-
-    def showPopup(self) -> None:  # noqa: N802
-        window = self.window()
-        refresh = getattr(window, "_refresh_model_list", None)
-        if callable(refresh):
-            refresh()
-        super().showPopup()
-
-    def hidePopup(self) -> None:  # noqa: N802
-        super().hidePopup()
-        window = self.window()
-        if getattr(window, "_model_names_pending", False):
-            window._model_names_pending = False
-            window._fill_model_combo()
 
 
 class MainWindow(QMainWindow):
@@ -100,7 +94,12 @@ class MainWindow(QMainWindow):
         self._seed_model: str | None = None
         self._seed_folder: str | None = None
         self._model_names: list[str] = []
+        self._grok_model_names: list[str] = []
+        self._registry: list[RegisteredModel] = []
+        self._lane_owner = ""
+        self._follow_lane = 0
         self._model_names_pending = False
+        self._model_popup_combo = None
         self._model_list_gen = 0
         self._model_applied = False
         self._active_model = ""
@@ -110,6 +109,10 @@ class MainWindow(QMainWindow):
         self._grok_connected = False
         self._forget_on_delete = ""
         self._link_lock = False
+        self._ollama_down = False
+        self._ollama_watch = QTimer(self)
+        self._ollama_watch.setInterval(1500)
+        self._ollama_watch.timeout.connect(self._recheck_ollama)
         self._turn_to_key: dict[str, str] = {}
         self._key_to_turn: dict[str, str] = {}
         self.hooks = WindowHooks(lambda: self)
@@ -123,6 +126,11 @@ class MainWindow(QMainWindow):
         self._wire()
         QTimer.singleShot(0, self._startup)
 
+    @property
+    def model_combo(self):
+        """First lane's model menu. Models are chosen per box, not on the toolbar."""
+        return self.composer.lanes[0].model
+
     def _build(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
@@ -135,49 +143,27 @@ class MainWindow(QMainWindow):
         strip_layout = QVBoxLayout(strip)
         strip_layout.setContentsMargins(8, 8, 8, 8)
         row1 = QHBoxLayout()
-        self.model_combo = ModelCombo()
-        self.model_combo.setObjectName("modelCombo")
-        self.model_combo.setMinimumWidth(200)
-        self.model_combo.setMaximumWidth(360)
-        self.model_combo.setToolTip(
-            "Models installed in Ollama. Choosing one unloads the others and loads this one."
-        )
         self.session_combo = QComboBox()
         self.session_combo.setObjectName("sessionCombo")
         self.session_combo.setMinimumWidth(260)
+        self.session_combo.setToolTip(
+            "Wrapper session. The history above the inputs belongs to this name."
+        )
         self.rename_button = QPushButton("Rename")
         self.rename_button.setObjectName("renameSession")
-        self.rename_button.setToolTip("Give this session a name. A name you set is kept.")
-        self.new_button = QPushButton("New Local")
-        self.new_button.setObjectName("newLocal")
-        self.new_button.setToolTip("Start a local session. Asks for a folder and an Ollama model.")
-        self.new_grok_button = QPushButton("New Grok")
-        self.new_grok_button.setObjectName("newGrok")
-        self.new_grok_button.setToolTip(
-            "Start a new Grok Build session. The Grok window stays closed."
-        )
-        self.end_button = QPushButton("End session")
-        self.reopen_button = QPushButton("Reopen Local")
-        self.reopen_button.setObjectName("reopenLocal")
-        self.reopen_button.setToolTip("Continue the closed local session selected in the list.")
-        self.reopen_grok_button = QPushButton("Reopen Grok")
-        self.reopen_grok_button.setObjectName("reopenGrok")
-        self.reopen_grok_button.setToolTip(
-            "Resume a Grok Build session that already exists. The next Ask Grok uses it."
+        self.rename_button.setToolTip("Give this wrapper session a name. A name you set is kept.")
+        self.details_button = QPushButton("Details")
+        self.details_button.setObjectName("sessionDetailsButton")
+        self.details_button.setToolTip(
+            "Working folder and the other details of this wrapper session. Every model shares them."
         )
         self.settings_button = QPushButton("Settings")
-        model_label = QLabel("Model")
-        model_label.setObjectName("modelLabel")
-        row1.addWidget(model_label)
-        row1.addWidget(self.model_combo)
-        row1.addWidget(QLabel("Session"))
+        session_label = QLabel("Session")
+        session_label.setObjectName("sessionLabel")
+        row1.addWidget(session_label)
         row1.addWidget(self.session_combo, 1)
         row1.addWidget(self.rename_button)
-        row1.addWidget(self.new_button)
-        row1.addWidget(self.new_grok_button)
-        row1.addWidget(self.end_button)
-        row1.addWidget(self.reopen_button)
-        row1.addWidget(self.reopen_grok_button)
+        row1.addWidget(self.details_button)
         row1.addWidget(self.settings_button)
         row2 = QHBoxLayout()
         self.exec_mode = QComboBox()
@@ -236,6 +222,7 @@ class MainWindow(QMainWindow):
             ("dotUser", "● You"),
             ("dotLocal", "● Local model"),
             ("dotGrok", "● Grok (hidden from local)"),
+            ("dotClaude", "● Claude (hidden from local)"),
             ("dotHost", "● Host"),
         ):
             dot = QLabel(text)
@@ -260,9 +247,13 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(self.transcript, 1)
         self.history = HistoryPanel()
         self.commands = CommandLog()
+        self.session_details = SessionDetails()
         tabs = QTabWidget()
+        tabs.setObjectName("sideTabs")
         tabs.addTab(self.history, "History")
         tabs.addTab(self.commands, "Commands")
+        tabs.addTab(self.session_details, "Details")
+        self.side_tabs = tabs
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
@@ -297,6 +288,7 @@ class MainWindow(QMainWindow):
         self.progress.hide()
         self.closed_banner.hide()
         self._build_menus()
+        self._fill_model_combo()
 
     def _build_menus(self) -> None:
         menu = self.menuBar().addMenu("Session")
@@ -327,18 +319,16 @@ class MainWindow(QMainWindow):
         menu.addAction(self.act_view_prompt)
         menu.addSeparator()
         menu.addAction(self.act_from_checked)
-
-        grok = self.menuBar().addMenu("Grok")
-        self.act_grok_start = QAction("Start session…", self)
-        self.act_grok_start.setObjectName("grokStartSession")
-        self.act_grok_export = QAction("Export transcript…", self)
-        self.act_grok_export.setObjectName("grokExport")
-        self.act_grok_delete = QAction("Delete session…", self)
-        self.act_grok_delete.setObjectName("grokDelete")
-        grok.addAction(self.act_grok_start)
-        grok.addSeparator()
-        grok.addAction(self.act_grok_export)
-        grok.addAction(self.act_grok_delete)
+        menu.addSeparator()
+        self.act_new = QAction("New session…", self)
+        self.act_new.setObjectName("newSession")
+        self.act_end = QAction("End session", self)
+        self.act_end.setObjectName("endSession")
+        self.act_reopen = QAction("Reopen session", self)
+        self.act_reopen.setObjectName("reopenSession")
+        menu.addAction(self.act_new)
+        menu.addAction(self.act_reopen)
+        menu.addAction(self.act_end)
 
     def _wire(self) -> None:
         orch = self.orchestrator
@@ -362,15 +352,14 @@ class MainWindow(QMainWindow):
             self._on_model_switch,
             Qt.ConnectionType.QueuedConnection,
         )
-        self.model_combo.activated.connect(self._model_activated)
         self.session_combo.currentIndexChanged.connect(self._session_picked)
         self.rename_button.clicked.connect(self._rename_session)
+        self.details_button.clicked.connect(self._show_session_details)
+        self.session_details.change_folder.connect(self._change_wrapper_folder)
         self.act_rename.triggered.connect(self._rename_session)
-        self.new_button.clicked.connect(self._new_session)
-        self.new_grok_button.clicked.connect(self._new_grok_session)
-        self.end_button.clicked.connect(self._end_session)
-        self.reopen_button.clicked.connect(self.orchestrator.reopen_current)
-        self.reopen_grok_button.clicked.connect(self._reopen_grok_session)
+        self.act_new.triggered.connect(self._new_session)
+        self.act_end.triggered.connect(self._end_session)
+        self.act_reopen.triggered.connect(self.orchestrator.reopen_current)
         self.settings_button.clicked.connect(self._open_settings)
         self.exec_mode.currentIndexChanged.connect(self._mode_changed)
         self.exec_limit.valueChanged.connect(self._mode_changed)
@@ -379,12 +368,12 @@ class MainWindow(QMainWindow):
         self.export_button.clicked.connect(self._export)
         self.print_button.clicked.connect(self._print)
         self.retry_button.clicked.connect(self._retry)
-        self.composer.send_local.connect(self._send_local)
-        self.composer.send_grok.connect(self._send_grok)
-        self.composer.send_both.connect(self._send_both)
-        self.composer.ask_grok.connect(self._ask_grok)
-        self.composer.interact.connect(self._interact)
+        self.composer.sent.connect(self._send_lane)
+        self.composer.action.connect(self._lane_action)
+        self.composer.model_changed.connect(self._lane_model_changed)
+        self.composer.lane_close.connect(self._close_extra_lane)
         self.composer.enter_mode_changed.connect(self._save_enter_mode)
+        self.composer.session_name_changed.connect(self._apply_wrapper_name)
         self.history.ask_local.clicked.connect(self._ask_local)
         self.history.new_from_checked.connect(self._new_from_checked)
         self.history.view_item.connect(self._view_history_item)
@@ -401,9 +390,6 @@ class MainWindow(QMainWindow):
         self.act_view_summary.triggered.connect(lambda: self._view_latest("summary"))
         self.act_view_prompt.triggered.connect(lambda: self._view_latest("prompt"))
         self.act_from_checked.triggered.connect(self._new_from_checked)
-        self.act_grok_start.triggered.connect(self._start_grok_session)
-        self.act_grok_export.triggered.connect(self._export_grok_session)
-        self.act_grok_delete.triggered.connect(self._delete_grok_session)
         self.progress.canceled.connect(self.orchestrator.cancel_shutdown)
 
     def _startup(self) -> None:
@@ -454,23 +440,28 @@ class MainWindow(QMainWindow):
             self.session_combo.setCurrentIndex(-1)
         self.session_combo.blockSignals(False)
         self._loading = False
+        if not current:
+            self._show_pending_wrapper_name(" ".join(self.composer.session_name().split()))
 
     def _reload_session_controls(self) -> None:
         session = self.orchestrator.current()
         self._loading = True
+        self._release_lanes_if_owner_changed()
         if session is None:
-            self.reopen_button.setEnabled(False)
-            self.end_button.setEnabled(False)
+            self.act_reopen.setEnabled(False)
+            self.act_end.setEnabled(False)
             self.closed_banner.hide()
-            self.composer.set_enabled(False)
-            self.model_combo.setEnabled(False)
+            self.composer.set_input_enabled(True)
             self.used_label.setText("")
             self.setWindowTitle("Monitor Maid")
-            self.status_label.setText("No session is open.")
+            self.status_label.setText(
+                "No session is open. Choose a model, then start a session in the box."
+            )
             self._loading = False
             self._apply_grok_gate()
             self._reload_transcript()
             self._reload_commands()
+            self._reload_details()
             return
         self.exec_mode.setCurrentIndex(max(0, self.exec_mode.findData(session.execution_mode)))
         self.exec_limit.setValue(session.auto_limit)
@@ -478,28 +469,35 @@ class MainWindow(QMainWindow):
         self.relay_limit.setValue(session.grok_relay_limit)
         closed = session.status != "open"
         self.closed_banner.setVisible(closed)
-        self.reopen_button.setEnabled(closed)
-        self.end_button.setEnabled(session.status == "open")
+        self.act_reopen.setEnabled(closed)
+        self.act_end.setEnabled(session.status == "open")
         can_type = session.status == "open" and self.orchestrator.accepting
-        self.composer.set_enabled(can_type)
+        self.composer.set_input_enabled(can_type)
         self.used_label.setText(
             f"auto {session.auto_used}/{session.auto_limit}   "
             f"forward {session.grok_relay_used}/{session.grok_relay_limit}"
         )
         model = session.ollama_model or Settings.load(self.db).ollama_model
         self._fill_model_combo(model)
-        open_session = session.status == "open"
-        self.model_combo.setEnabled(
-            open_session and self.orchestrator.accepting and not self.orchestrator.busy
-        )
         self.setWindowTitle(f"Monitor Maid — {session.title}")
+        self.composer.set_session_name(session.title)
         if self._switch_gen == self._switch_reported:
-            self.status_label.setText(f"{session.status}  ·  {model}")
+            self.status_label.setText(f"{session.title}  ·  {session.status}")
         self._loading = False
         self._apply_grok_gate()
         self._reload_transcript()
         self._reload_commands()
+        self._reload_details()
         self._consider_model_switch(model)
+
+    def _release_lanes_if_owner_changed(self) -> None:
+        """A different wrapper session does not keep another session's model bindings."""
+        owner = self.orchestrator.session_id or ""
+        if owner == self._lane_owner:
+            return
+        self._lane_owner = owner
+        for lane in self.composer.lanes:
+            lane.binding = LaneBinding()
 
     def _reload_transcript(self) -> None:
         session = self.orchestrator.current()
@@ -577,39 +575,56 @@ class MainWindow(QMainWindow):
             return
         self.commands.set_records(self.db.list_commands(session.id))
 
-    def _fill_model_combo(self, current: str | None = None) -> None:
+    def _registered_models(self, current: str | None = None) -> list[RegisteredModel]:
         if current is None:
             session = self.orchestrator.current()
             if session and session.ollama_model:
                 current = session.ollama_model
             else:
                 current = Settings.load(self.db).ollama_model
-        chosen, names = model_choices(current or "", self._model_names)
-        self.model_combo.blockSignals(True)
-        self.model_combo.clear()
-        if names:
-            self.model_combo.addItems(names)
-            index = self.model_combo.findText(chosen)
-            if index >= 0:
-                self.model_combo.setCurrentIndex(index)
-        self.model_combo.blockSignals(False)
+        _chosen, names = model_choices(current or "", self._model_names)
+        return build_registry(names, self._grok_model_names)
+
+    def _fill_model_combo(self, current: str | None = None) -> None:
+        self._registry = self._registered_models(current)
+        self.composer.set_models(self._registry)
+
+    def _model_popup_open(self) -> bool:
+        # view().isVisible() stays false while the menu is open, so a refill
+        # used to clear() the second box and throw away the model it picked.
+        combo = self._model_popup_combo
+        return combo is not None
 
     def _refresh_model_list(self) -> None:
-        """Ask Ollama for the installed models. This is `ollama list`."""
+        """Ask Ollama and Grok for the models they can run."""
         self._model_list_gen += 1
         generation = self._model_list_gen
         url = Settings.load(self.db).ollama_url
 
         def work() -> None:
+            lines = ["OK"]
             try:
                 names = OllamaClient(url).list_models()
-                payload = "\n".join(names)
+                lines.extend(f"OLLAMA\t{name}" for name in names)
             except OllamaError as exc:
-                payload = "ERROR\n" + str(exc)
+                lines.append("OLLAMA_ERROR\t" + str(exc))
             except Exception as exc:  # noqa: BLE001 — the list is optional
-                payload = "ERROR\n" + str(exc)
+                lines.append("OLLAMA_ERROR\t" + str(exc))
+            # Show Ollama before `grok models` returns. That command can be slow.
             try:
-                self._models_listed.emit(generation, payload)
+                self._models_listed.emit(generation, "\n".join(lines))
+            except RuntimeError:
+                return
+            if not grok_available():
+                return
+            try:
+                lines.extend(f"GROK\t{name}" for name in list_grok_models())
+            except GrokBuildError as exc:
+                lines.append("GROK_ERROR\t" + str(exc))
+            except Exception as exc:  # noqa: BLE001 — Grok stays as the default entry
+                lines.append("GROK_ERROR\t" + str(exc))
+            try:
+                self._models_listed.emit(generation, "\n".join(lines))
             except RuntimeError:
                 return
 
@@ -618,31 +633,65 @@ class MainWindow(QMainWindow):
     def _on_models_listed(self, generation: int, payload: str) -> None:
         if generation != self._model_list_gen or self._quitting or self._quit_done:
             return
-        error = ""
-        if payload.startswith("ERROR\n"):
-            error = payload.split("\n", 1)[1]
-        else:
-            names = [line.strip() for line in payload.splitlines() if line.strip()]
-            if names:
-                self._model_names = names
-        if self.model_combo.view().isVisible():
+        ollama: list[str] = []
+        grok: list[str] = []
+        ollama_error = ""
+        for line in payload.splitlines():
+            if line.startswith("OLLAMA\t"):
+                name = line.split("\t", 1)[1].strip()
+                if name:
+                    ollama.append(name)
+            elif line.startswith("GROK\t"):
+                name = line.split("\t", 1)[1].strip()
+                if name:
+                    grok.append(name)
+            elif line.startswith("OLLAMA_ERROR\t"):
+                ollama_error = line.split("\t", 1)[1]
+        if ollama:
+            self._model_names = ollama
+        if grok:
+            self._grok_model_names = grok
+        if self._model_popup_open():
             self._model_names_pending = True
             return
         self._fill_model_combo()
-        if error and not self._model_names:
-            self.model_combo.setToolTip(error)
-        elif self._model_names:
-            self.model_combo.setToolTip(
-                "Models installed in Ollama. Choosing one unloads the others and loads this one."
-            )
+        if ollama_error and not self._model_names and self.composer.lanes:
+            self.composer.lanes[0].model.setToolTip(ollama_error)
 
-    def _model_activated(self, index: int) -> None:
+    def _lane_model_changed(self, index: int, key: str) -> None:
         if self._loading:
             return
-        name = self.model_combo.itemText(index).strip()
-        if not name:
+        model = model_by_key(self._registry, key)
+        if model is None:
             return
-        self.orchestrator.set_ollama_model(name)
+        lane = self.composer.lanes[index] if 0 <= index < len(self.composer.lanes) else None
+        if lane is None:
+            return
+        # A started box keeps sending. The next Enter goes to the model now shown.
+        if lane.binding.started and lane.binding.model_key and lane.binding.model_key != key:
+            if not self._arm_lane(index, model):
+                return
+            self.status_label.setText(
+                f"This box now sends to {model.label}. Enter submits. "
+                "The name and folder stay on the wrapper."
+            )
+            return
+        if model.backend != "ollama":
+            return
+        session = self.orchestrator.current()
+        if session is None or session.status != "open":
+            return
+        self.orchestrator.set_ollama_model(model.model)
+
+    def _model_activated(self, index: int) -> None:
+        """Compatibility for tests that pick a row in the first lane's model menu."""
+        combo = self.composer.lanes[0].model
+        if index < 0 or index >= combo.count():
+            return
+        if combo.currentIndex() != index:
+            combo.setCurrentIndex(index)
+            return
+        self._lane_model_changed(0, str(combo.itemData(index) or ""))
 
     def _consider_model_switch(self, model: str) -> None:
         if not model:
@@ -719,7 +768,7 @@ class MainWindow(QMainWindow):
         if self._loading:
             return
         sid = self.session_combo.currentData()
-        if sid and sid != self.orchestrator.session_id:
+        if sid and sid != "__pending__" and sid != self.orchestrator.session_id:
             self.orchestrator.select_session(str(sid))
 
     def _rename_session(self) -> None:
@@ -765,26 +814,12 @@ class MainWindow(QMainWindow):
         self._open_local_session()
 
     def _open_local_session(self) -> None:
-        current = ""
-        session = self.orchestrator.current()
-        if session and session.ollama_model:
-            current = session.ollama_model
-        else:
-            current = Settings.load(self.db).ollama_model
-        dialog = LocalSessionDialog(
-            self._model_names,
-            current,
-            self._default_local_folder(),
-            self,
-        )
-        if not dialog.exec():
+        dialog = self._ask_wrapper_session()
+        if dialog is None:
             return
         self._remember_folder(dialog.choice_folder)
-        self.orchestrator.new_session(
-            ollama_model=dialog.choice_model,
-            cwd=dialog.choice_folder,
-        )
-        self.composer.local_edit.setFocus()
+        self.orchestrator.new_session(cwd=dialog.choice_folder, title=dialog.choice_name)
+        self.composer.focus_lane(0)
 
     def _create_summary(self) -> None:
         self.orchestrator.request_summary()
@@ -796,8 +831,14 @@ class MainWindow(QMainWindow):
         self.orchestrator.request_prompt("local_llm")
 
     def _create_prompt_grok(self) -> None:
-        if self._ensure_grok_session("") is None:
+        lane = self._grok_lane()
+        if lane is None or not (lane.binding.bound or lane.binding.pending_session_id):
+            self.status_label.setText("Start or resume Grok in a box first.")
             return
+        model = self.composer.model_at(lane.index)
+        if model is None:
+            return
+        self._save_grok_config(lane, model.model)
         self.orchestrator.request_prompt("grok")
 
     def _browse_notes(self) -> None:
@@ -1031,30 +1072,42 @@ class MainWindow(QMainWindow):
         if mode:
             self.orchestrator.set_relay_mode(str(mode), self.relay_limit.value())
 
-    def _send_local(self, text: str) -> None:
-        if not self.orchestrator.submit_local(text):
-            self.composer.local_edit.setPlainText(text)
-
-    def _send_grok(self, text: str) -> None:
-        prepared = self._ensure_grok_session(text)
-        if prepared is None:
-            self.composer.grok_edit.setPlainText(text)
+    def _send_lane(self, index: int, text: str) -> None:
+        lane = self.composer.lanes[index]
+        model = self.composer.model_at(index)
+        session = self.orchestrator.current()
+        if model is None or session is None or session.status != "open":
+            self.status_label.setText(
+                "Start or resume a session in this box first. "
+                "History stays on the wrapper session."
+            )
+            self.composer.restore(index, text)
             return
-        _config, prompt = prepared
-        if not self.orchestrator.submit_grok(prompt):
-            self.composer.grok_edit.setPlainText(prompt)
-
-    def _send_both(self, local: str, grok: str) -> None:
-        if grok.strip():
-            prepared = self._ensure_grok_session(grok)
-            if prepared is None:
-                self.composer.local_edit.setPlainText(local)
-                self.composer.grok_edit.setPlainText(grok)
-                return
-            grok = prepared[1]
-        if not self.orchestrator.submit_both(local, grok):
-            self.composer.local_edit.setPlainText(local)
-            self.composer.grok_edit.setPlainText(grok)
+        if not self._ready_to_send(index, model):
+            self.composer.restore(index, text)
+            return
+        lane = self.composer.lanes[index]
+        self._follow_lane = index
+        if model.backend == "ollama":
+            self.orchestrator.set_ollama_model(model.model)
+            if not self.orchestrator.submit_local(text):
+                self.composer.restore(index, text)
+            return
+        sent = self.orchestrator.submit_agent(
+            text,
+            backend=model.backend,
+            model=model.model,
+            resume_id=lane.binding.session_id if lane.binding.bound else None,
+            new_session_id=None if lane.binding.bound else lane.binding.pending_session_id,
+            always_approve=lane.binding.always_approve,
+            cwd=session.cwd or self.orchestrator.cwd,
+            lane=index,
+        )
+        if not sent:
+            self.composer.restore(index, text)
+            return
+        if model.backend == "grok":
+            self._save_grok_config(lane, model.model)
 
     def _selected(self):
         items = self.history.selected_items()
@@ -1063,119 +1116,482 @@ class MainWindow(QMainWindow):
             return None
         return items
 
-    def _ask_grok(self) -> None:
-        text = self.composer.grok_edit.toPlainText()
-        items = self.history.selected_items()
-        if not text.strip() and not items:
-            self.status_label.setText("Type a prompt in the Grok box, then click Ask Grok.")
-            return
-        prepared = self._ensure_grok_session(text)
-        if prepared is None:
-            return
-        _config, prompt = prepared
-        if items:
-            question = prompt.strip() or "What should I make of the selected items?"
-            sent = self.orchestrator.submit_selection_grok(items, question)
-        else:
-            sent = self.orchestrator.submit_grok(prompt)
-        if not sent:
-            self.status_label.setText("Could not send that to Grok Build.")
-            return
-        self.composer.grok_edit.clear()
+    def _lane_action(self, index: int, name: str) -> None:
+        if name == "start":
+            self._start_lane(index)
+        elif name == "resume":
+            self._resume_lane(index)
+        elif name == "end":
+            self._end_lane(index)
+        elif name == "interact":
+            self._interact(index)
+        elif name == "export":
+            self._export_lane(index)
+        elif name == "delete":
+            self._delete_lane(index)
+        elif name == "details":
+            self._model_session_details(index)
 
-    def _ensure_grok_session(self, prompt: str, *, force: bool = False, intent: str = ""):
-        """Ask for a directory and session the first time, then remember them.
-
-        Returns (config, prompt) or None when the person cancels or grok is missing.
-        `force` opens the dialog again so Start session can change the directory.
-        """
-        if not grok_available():
+    def _start_lane(self, index: int) -> None:
+        model = self.composer.model_at(index)
+        if model is None:
+            self.status_label.setText("Choose a model first.")
+            return
+        if not self._ensure_wrapper_open():
+            return
+        if model.backend == "grok" and not grok_available():
             self.status_label.setText(
                 "grok was not found on PATH. Install Grok Build, then try again."
             )
-            return None
-        path = self.orchestrator.grok_config_file()
-        if self._grok_connected and not force:
-            return load_config(path), prompt
-        dialog = GrokSessionDialog(load_config(path), prompt, self, intent=intent)
-        if not dialog.exec():
-            return None
-        config = dialog.config()
-        save_config(config, path)
-        self._grok_connected = True
-        typed = dialog.prompt_text().strip()
-        return config, typed or prompt
-
-    def _new_grok_session(self) -> None:
-        self._begin_grok_session("new")
-
-    def _reopen_grok_session(self) -> None:
-        self._begin_grok_session("resume")
-
-    def _start_grok_session(self) -> None:
-        self._begin_grok_session("")
-
-    def _begin_grok_session(self, intent: str) -> None:
-        text = self.composer.grok_edit.toPlainText()
-        prepared = self._ensure_grok_session(text, force=True, intent=intent)
-        if prepared is None:
             return
-        _config, prompt = prepared
-        if not prompt.strip():
-            if intent == "resume":
+        if model.backend == "claude":
+            from monitor_maid.claude_build import claude_available
+
+            if not claude_available():
                 self.status_label.setText(
-                    "Grok Build session resumed. Type in the Grok box, then click Ask Grok."
+                    "claude was not found on PATH. Install Claude Code, then try again."
                 )
-            else:
+                return
+        lane = self.composer.lanes[index]
+        session = self.orchestrator.current()
+        assert session is not None
+        if model.backend == "ollama":
+            self.orchestrator.set_ollama_model(model.model)
+            lane.binding = LaneBinding(started=True, model_key=model.key)
+            self.status_label.setText(
+                f"{model.label} is ready in this box. History stays on {session.title}."
+            )
+        else:
+            pending = str(uuid.uuid4())
+            lane.binding = LaneBinding(
+                started=True,
+                pending_session_id=pending,
+                model_key=model.key,
+            )
+            if model.backend == "grok":
+                self._save_grok_config(lane, model.model)
+            self.status_label.setText(
+                f"New {model.label} session on {session.title}. Type in this box and press Enter."
+            )
+        self.composer.focus_lane(index)
+        self._reload_details()
+
+    def _resume_lane(self, index: int) -> None:
+        model = self.composer.model_at(index)
+        if model is None:
+            self.status_label.setText("Choose a model first.")
+            return
+        if model.backend == "ollama":
+            session = self.orchestrator.current()
+            if session is None:
                 self.status_label.setText(
-                    "Grok Build session ready. Type in the Grok box, then click Ask Grok."
+                    "Choose a wrapper session in the session list, then resume."
                 )
-            self.composer.grok_edit.setFocus()
+                return
+            if session.status != "open":
+                self.orchestrator.reopen_current()
+            self.orchestrator.set_ollama_model(model.model)
+            self.composer.lanes[index].binding = LaneBinding(started=True, model_key=model.key)
+            current = self.orchestrator.current()
+            title = current.title if current else "this session"
+            self.status_label.setText(
+                f"{model.label} continues {title}. History stays on that session."
+            )
+            self.composer.focus_lane(index)
+            self._reload_details()
             return
-        if not self.orchestrator.submit_grok(prompt):
-            self.composer.grok_edit.setPlainText(prompt)
-            self.status_label.setText("Could not send that to Grok Build.")
+        if model.backend == "grok" and not grok_available():
+            self.status_label.setText(
+                "grok was not found on PATH. Install Grok Build, then try again."
+            )
             return
-        self.composer.grok_edit.clear()
+        if model.backend == "claude":
+            from monitor_maid.claude_build import claude_available
 
-    def _offer_follow_up(self, _session_id: str) -> None:
-        """Return the cursor to the Grok box after a Grok reply.
-
-        The session id is already stored. The next Ask Grok resumes it.
-        """
-        self.composer.grok_edit.setFocus()
-        self.status_label.setText(
-            "Type a follow-up in the Grok box, then click Ask Grok."
+            if not claude_available():
+                self.status_label.setText(
+                    "claude was not found on PATH. Install Claude Code, then try again."
+                )
+                return
+        if not self._ensure_wrapper_open():
+            return
+        session = self.orchestrator.current()
+        assert session is not None
+        directory = session.cwd or self._default_local_folder()
+        if model.backend == "grok":
+            loader = list_grok_sessions
+            title = "Resume Grok"
+        else:
+            loader = list_claude_sessions
+            title = "Resume Claude"
+        dialog = AgentResumeDialog(
+            title=title,
+            directory=directory,
+            loader=loader,
+            parent=self,
+            folder_locked=True,
         )
+        if not dialog.exec():
+            return
+        lane = self.composer.lanes[index]
+        lane.binding = LaneBinding(
+            started=True,
+            bound=True,
+            session_id=dialog.choice_id,
+            model_key=model.key,
+        )
+        if model.backend == "grok":
+            self._save_grok_config(lane, model.model)
+        self._grok_connected = model.backend == "grok"
+        self.status_label.setText(
+            f"Resumed {model.label}. Type in this box and press Enter. "
+            f"History stays on {self.orchestrator.current().title}."
+        )
+        self.composer.focus_lane(index)
+        self._reload_details()
+
+    def _close_extra_lane(self, index: int) -> None:
+        """Close a second or third box and end the model session that was in it."""
+        if index <= 0 or index >= len(self.composer.lanes):
+            return
+        self._end_lane(index, closing_box=True)
+        self.composer.remove_lane(index)
+        if self._follow_lane >= len(self.composer.lanes):
+            self._follow_lane = 0
+        self.composer.focus_lane(0)
+        self._reload_details()
+        self.status_label.setText(
+            "Closed that box and ended its model session. "
+            "The wrapper session still holds the name, folder, and history."
+        )
+
+    def _model_session_details(self, index: int) -> None:
+        lane = self.composer.lanes[index] if 0 <= index < len(self.composer.lanes) else None
+        model = self.composer.model_at(index) if lane is not None else None
+        if lane is None or model is None:
+            return
+        session = self.orchestrator.current()
+        dialog = ModelSessionDialog(
+            box=index + 1,
+            name=self.composer.session_name(),
+            folder=(session.cwd if session else "") or self._default_local_folder(),
+            models=list(self._registry),
+            model_key=lane.model_key(),
+            status=self._model_session_status(lane, model),
+            parent=self,
+        )
+        if not dialog.exec():
+            return
+        self._apply_model_session_details(
+            index,
+            name=dialog.choice_name,
+            folder=dialog.choice_folder,
+            model_key=dialog.choice_model_key,
+        )
+
+    def _model_session_status(self, lane, model) -> str:
+        shared = "Name and folder are shared with the wrapper and the other boxes."
+        if not lane.binding.started:
+            return f"This model session has not been started.\n{shared}"
+        if lane.binding.bound and lane.binding.session_id:
+            return (
+                f"{model.label} is started. Model session id: {lane.binding.session_id}\n"
+                f"{shared}"
+            )
+        if lane.binding.pending_session_id:
+            return (
+                f"{model.label} is started. The model session id is created on the first send.\n"
+                f"{shared}"
+            )
+        return f"{model.label} is started in this box.\n{shared}"
+
+    def _apply_model_session_details(
+        self,
+        index: int,
+        *,
+        name: str,
+        folder: str,
+        model_key: str,
+    ) -> None:
+        """Save this box's model, and the shared wrapper name and folder."""
+        lane = self.composer.lanes[index] if 0 <= index < len(self.composer.lanes) else None
+        if lane is None:
+            return
+        if name:
+            self._apply_wrapper_name(name)
+        if folder and Path(folder).is_dir():
+            self._remember_folder(folder)
+            session = self.orchestrator.current()
+            if session is not None:
+                self.orchestrator.set_session_folder(folder)
+        if model_key and model_key != lane.model_key():
+            combo = lane.model
+            found = combo.findData(model_key)
+            if found >= 0:
+                combo.setCurrentIndex(found)
+        self._reload_details()
+        self.status_label.setText(
+            "Saved this model session. The name and folder are on the wrapper, "
+            "so every box uses them."
+        )
+
+    def _same_model_session(self, binding: LaneBinding, model: RegisteredModel) -> bool:
+        """True when this box is already sending to model.
+
+        The plain Grok entry (``grok:``) is the same session after a refresh
+        replaces it with a named Grok model. A different model is not.
+        """
+        if not binding.started or not binding.model_key:
+            return False
+        if binding.model_key == model.key:
+            return True
+        backend, _, name = binding.model_key.partition(":")
+        if backend != model.backend:
+            return False
+        return name == "" or name == model.model
+
+    def _ready_to_send(self, index: int, model: RegisteredModel) -> bool:
+        """Point this box at model, then let Enter submit."""
+        lane = self.composer.lanes[index]
+        if self._same_model_session(lane.binding, model):
+            if lane.binding.model_key != model.key:
+                lane.binding.model_key = model.key
+            return True
+        return self._arm_lane(index, model)
+
+    def _arm_lane(self, index: int, model: RegisteredModel) -> bool:
+        """Start this box on model without closing the wrapper session."""
+        if model.backend == "grok" and not grok_available():
+            self.status_label.setText(
+                "grok was not found on PATH. Install Grok Build, then try again."
+            )
+            return False
+        if model.backend == "claude":
+            from monitor_maid.claude_build import claude_available
+
+            if not claude_available():
+                self.status_label.setText(
+                    "claude was not found on PATH. Install Claude Code, then try again."
+                )
+                return False
+        lane = self.composer.lanes[index]
+        self._note_closed_model_session(index, lane.binding)
+        if model.backend == "ollama":
+            session = self.orchestrator.current()
+            if session is not None and session.status == "open":
+                self.orchestrator.set_ollama_model(model.model)
+            lane.binding = LaneBinding(started=True, model_key=model.key)
+        else:
+            lane.binding = LaneBinding(
+                started=True,
+                pending_session_id=str(uuid.uuid4()),
+                model_key=model.key,
+            )
+            if model.backend == "grok":
+                self._save_grok_config(lane, model.model)
+        self._reload_details()
+        return True
+
+    def _note_closed_model_session(self, index: int, binding: LaneBinding) -> None:
+        session = self.orchestrator.current()
+        if session is None or not binding.bound or not binding.session_id:
+            return
+        model = model_by_key(self._registry, binding.model_key) if binding.model_key else None
+        if model is None:
+            model = self.composer.model_at(index)
+        if model is None:
+            return
+        label = "Grok Build" if model.backend == "grok" else model.label
+        self.db.add_turn(
+            session.id,
+            actor="system",
+            kind="message",
+            content=f"{label} session: {binding.session_id}",
+            visible_to_local=True,
+        )
+        self.orchestrator.transcript_changed.emit()
+
+    def _end_lane(self, index: int, *, closing_box: bool = False) -> None:
+        lane = self.composer.lanes[index]
+        binding = lane.binding
+        session = self.orchestrator.current()
+        self._note_closed_model_session(index, binding)
+        lane.binding = LaneBinding()
+        title = session.title if session else "the wrapper session"
+        if closing_box:
+            self._reload_details()
+            return
+        self.status_label.setText(
+            f"Ended the model session in this box. {title} keeps the history."
+        )
+        self.composer.focus_lane(index)
+        self._reload_details()
+
+    def _show_session_details(self) -> None:
+        self._reload_details()
+        self.side_tabs.setCurrentWidget(self.session_details)
+
+    def _change_wrapper_folder(self) -> None:
+        session = self.orchestrator.current()
+        if session is None:
+            return
+        start = session.cwd or self._default_local_folder()
+        chosen = QFileDialog.getExistingDirectory(self, "Working folder", start)
+        if not chosen:
+            return
+        path = str(Path(chosen).expanduser().resolve())
+        if not Path(path).is_dir():
+            return
+        self._remember_folder(path)
+        self.orchestrator.set_session_folder(path)
+        self.status_label.setText(f"Working folder is {path}. Every model uses it.")
+
+    def _reload_details(self) -> None:
+        self.session_details.show_wrapper(self.orchestrator.current(), self._started_models())
+
+    def _started_models(self) -> list[str]:
+        lines: list[str] = []
+        for lane in self.composer.lanes:
+            model = self.composer.model_at(lane.index)
+            if model is None or not lane.binding.started:
+                continue
+            parts = [f"Box {lane.index + 1}", model.label]
+            if lane.binding.bound and lane.binding.session_id:
+                parts.append(lane.binding.session_id)
+            elif lane.binding.pending_session_id:
+                parts.append("new session, not sent yet")
+            lines.append(" · ".join(parts))
+        return lines
+
+    def _ensure_wrapper_open(self) -> bool:
+        session = self.orchestrator.current()
+        if session is not None and session.status == "open":
+            return True
+        dialog = self._ask_wrapper_session()
+        if dialog is None:
+            return False
+        self._remember_folder(dialog.choice_folder)
+        self.orchestrator.new_session(cwd=dialog.choice_folder, title=dialog.choice_name)
+        return self.orchestrator.current() is not None
+
+    def _ask_wrapper_session(self) -> WrapperSessionDialog | None:
+        """Folder for a new wrapper session. The name field is the shared session name."""
+        previous = self.composer.session_name()
+        session = self.orchestrator.current()
+        live = session is None or session.status != "open"
+        dialog = WrapperSessionDialog(
+            self._default_local_folder(),
+            self,
+            name=previous,
+            on_name=self._apply_wrapper_name if live else None,
+        )
+        if not dialog.exec():
+            if live:
+                self._apply_wrapper_name(previous)
+            return None
+        return dialog
+
+    def _apply_wrapper_name(self, name: str) -> None:
+        """A name typed on any box is the wrapper session name, immediately."""
+        self.composer.set_session_name(name)
+        cleaned = " ".join(name.split())
+        if len(cleaned) > 120:
+            cleaned = cleaned[:117] + "..."
+        session = self.orchestrator.current()
+        if session is None:
+            self._show_pending_wrapper_name(cleaned)
+            return
+        if cleaned and cleaned != session.title:
+            self.orchestrator.rename_session(cleaned, announce=False)
+        if cleaned:
+            self.setWindowTitle(f"Monitor Maid — {cleaned}")
+        self._reload_details()
+
+    def _show_pending_wrapper_name(self, title: str) -> None:
+        """Show a name in the session list before the wrapper session exists."""
+        if self.orchestrator.session_id:
+            return
+        self.setWindowTitle(f"Monitor Maid — {title}" if title else "Monitor Maid")
+        self.session_combo.blockSignals(True)
+        pending = self.session_combo.findData("__pending__")
+        if not title:
+            if pending >= 0:
+                self.session_combo.removeItem(pending)
+            self.session_combo.blockSignals(False)
+            return
+        if pending < 0:
+            self.session_combo.insertItem(0, title, "__pending__")
+            pending = 0
+        else:
+            self.session_combo.setItemText(pending, title)
+        self.session_combo.setCurrentIndex(pending)
+        self.session_combo.blockSignals(False)
+
+    def _grok_lane(self):
+        for lane in self.composer.lanes:
+            model = self.composer.model_at(lane.index)
+            if model and model.backend == "grok" and lane.binding.started:
+                return lane
+        return None
+
+    def _save_grok_config(self, lane, model_name: str) -> None:
+        session = self.orchestrator.current()
+        config = GrokBuildConfig(
+            cwd=(session.cwd if session else "") or self.orchestrator.cwd,
+            session_id=lane.binding.session_id,
+            bound=lane.binding.bound,
+            pending_session_id=lane.binding.pending_session_id,
+            model=model_name,
+            always_approve=lane.binding.always_approve,
+            output_format="streaming-json",
+        )
+        save_config(config, self.orchestrator.grok_config_file())
+        self._grok_connected = True
+
+    def _offer_follow_up(self, session_id: str) -> None:
+        """Return the cursor to the box that just finished, and resume that model session."""
+        index = self._follow_lane
+        if 0 <= index < len(self.composer.lanes) and session_id:
+            lane = self.composer.lanes[index]
+            lane.binding.started = True
+            lane.binding.bound = True
+            lane.binding.session_id = session_id
+            lane.binding.pending_session_id = ""
+            model = self.composer.model_at(index)
+            if model and model.backend == "grok":
+                self._save_grok_config(lane, model.model)
+        self.composer.focus_lane(index)
+        label = "the model"
+        model = self.composer.model_at(index)
+        if model is not None:
+            label = model.label
+        self.status_label.setText(f"Type a follow-up for {label}. Enter sends it.")
 
     def _announce_grok_session(self) -> None:
         config = load_config(self.orchestrator.grok_config_file())
         if not config.bound or not config.session_id:
             return
         self.status_label.setText(f"Grok Build session {config.session_id}")
-        QMessageBox.information(
-            self,
-            "Grok Build session",
-            "This session can be resumed later.\n\n" + config.session_id,
-        )
 
-    def _export_grok_session(self) -> None:
-        if not grok_available():
-            self.status_label.setText("grok was not found on PATH.")
+    def _export_lane(self, index: int) -> None:
+        model = self.composer.model_at(index)
+        if model is None or model.backend not in {"grok", "claude"}:
             return
-        config = load_config(self.orchestrator.grok_config_file())
+        lane = self.composer.lanes[index]
+        session = self.orchestrator.current()
+        cwd = (session.cwd if session else "") or self.orchestrator.cwd
         session_id, accepted = QInputDialog.getText(
             self,
-            "Export Grok session",
+            f"Export {model.label}",
             "Session id",
-            text=config.session_id,
+            text=lane.binding.session_id,
         )
         if not accepted or not session_id.strip():
             return
         path, _selected = QFileDialog.getSaveFileName(
             self,
-            "Export Grok transcript",
-            "grok-session.md",
+            f"Export {model.label}",
+            f"{model.backend}-session.md",
             "Markdown (*.md)",
         )
         if not path:
@@ -1186,60 +1602,71 @@ class MainWindow(QMainWindow):
         if target.exists():
             self.status_label.setText("That file already exists. Choose a new name.")
             return
-        cwd = config.cwd or os.getcwd()
-        self.status_label.setText("Exporting the Grok Build session…")
+        backend = model.backend
+        self.status_label.setText(f"Exporting the {model.label} session…")
 
         def work() -> None:
             try:
-                export_session(session_id.strip(), target, cwd=cwd)
-            except GrokBuildError as exc:
+                if backend == "claude":
+                    export_claude_session(session_id.strip(), target, cwd=cwd)
+                else:
+                    export_session(session_id.strip(), target, cwd=cwd)
+            except (GrokBuildError, ClaudeBuildError) as exc:
                 self._grok_job_done.emit(str(exc), False)
                 return
             self._grok_job_done.emit(f"Exported {target}", True)
 
-        threading.Thread(target=work, name="monitor-maid-grok-export", daemon=True).start()
+        threading.Thread(target=work, name="monitor-maid-export", daemon=True).start()
 
-    def _delete_grok_session(self) -> None:
-        if not grok_available():
-            self.status_label.setText("grok was not found on PATH.")
+    def _delete_lane(self, index: int) -> None:
+        model = self.composer.model_at(index)
+        if model is None or model.backend not in {"grok", "claude"}:
             return
-        config = load_config(self.orchestrator.grok_config_file())
+        lane = self.composer.lanes[index]
+        session = self.orchestrator.current()
+        cwd = (session.cwd if session else "") or self.orchestrator.cwd
         session_id, accepted = QInputDialog.getText(
             self,
-            "Delete Grok session",
+            f"Delete {model.label}",
             "Session id to delete",
-            text=config.session_id,
+            text=lane.binding.session_id,
         )
         if not accepted or not session_id.strip():
             return
         session_id = session_id.strip()
         confirm = QMessageBox.question(
             self,
-            "Delete Grok session",
-            f"Delete Grok Build session {session_id}?\n\nThis cannot be undone.",
+            f"Delete {model.label}",
+            f"Delete session {session_id}?\n\nThe wrapper history is kept. This cannot be undone.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
-        cwd = config.cwd or os.getcwd()
-        self.status_label.setText("Deleting the Grok Build session…")
+        backend = model.backend
+        self.status_label.setText(f"Deleting the {model.label} session…")
 
         def work() -> None:
             try:
-                delete_session(session_id, cwd=cwd)
-            except GrokBuildError as exc:
+                if backend == "claude":
+                    delete_claude_session(session_id, cwd=cwd)
+                else:
+                    delete_session(session_id, cwd=cwd)
+            except (GrokBuildError, ClaudeBuildError) as exc:
                 self._grok_job_done.emit(str(exc), False)
                 return
-            self._grok_job_done.emit(f"Deleted Grok Build session {session_id}", True)
+            self._grok_job_done.emit(f"Deleted {backend} session {session_id}", True)
 
         self._forget_on_delete = session_id
-        threading.Thread(target=work, name="monitor-maid-grok-delete", daemon=True).start()
+        threading.Thread(target=work, name="monitor-maid-delete", daemon=True).start()
 
     def _on_grok_job(self, message: str, ok: bool) -> None:
         self.status_label.setText(message)
         forget = self._forget_on_delete
         self._forget_on_delete = ""
         if ok and forget and message.startswith("Deleted"):
+            for lane in self.composer.lanes:
+                if lane.binding.session_id == forget:
+                    lane.binding = LaneBinding()
             config = load_config(self.orchestrator.grok_config_file())
             if config.session_id == forget:
                 config.session_id = ""
@@ -1251,16 +1678,22 @@ class MainWindow(QMainWindow):
         if not ok:
             self.orchestrator._notice(self.orchestrator.session_id, message)
 
-    def _interact(self) -> None:
+    def _interact(self, index: int = 0) -> None:
         if self.orchestrator.current() is None:
             self.status_label.setText("Open a local session first.")
             return
-        prepared = self._ensure_grok_session("")
-        if prepared is None:
+        lane = self.composer.lanes[index] if 0 <= index < len(self.composer.lanes) else None
+        model = self.composer.model_at(index) if lane is not None else None
+        if (
+            lane is None
+            or model is None
+            or model.backend != "grok"
+            or not (lane.binding.bound or lane.binding.pending_session_id)
+        ):
+            self.status_label.setText("Start or resume Grok in this box first.")
             return
-        typed = prepared[1].strip()
-        if typed:
-            self.composer.grok_edit.setPlainText(typed)
+        self._save_grok_config(lane, model.model)
+        self._follow_lane = index
         if not self.orchestrator.submit_interact():
             if not self.status_label.text():
                 self.status_label.setText("Could not start Interact with Local.")
@@ -1358,29 +1791,12 @@ class MainWindow(QMainWindow):
     def _apply_grok_gate(self) -> None:
         ready = grok_available()
         missing = "The grok command is not on PATH."
-        session = self.orchestrator.current()
-        open_session = (
-            session is not None
-            and session.status == "open"
-            and self.orchestrator.accepting
-        )
-        self.composer.set_grok_available(ready)
         self._sync_prompt_grok_action()
-        self.new_grok_button.setEnabled(ready)
-        self.reopen_grok_button.setEnabled(ready)
-        grok_tip = "" if ready else missing
-        self.new_grok_button.setToolTip(
-            grok_tip or "Start a new Grok Build session. The Grok window stays closed."
-        )
-        self.reopen_grok_button.setToolTip(
-            grok_tip or "Resume a Grok Build session that already exists. The next Ask Grok uses it."
-        )
         self.relay_mode.setEnabled(ready)
         self.relay_limit.setEnabled(ready)
         if not ready:
             self.relay_mode.setToolTip(missing)
             self.relay_limit.setToolTip(missing)
-        self.composer.set_interact_enabled(ready and open_session)
 
     def _show_ollama(self, status: str) -> None:
         hints = {
@@ -1388,13 +1804,29 @@ class MainWindow(QMainWindow):
             "timeout": "Ollama did not answer in time. Check that `ollama serve` is still running.",
         }
         if status == "online":
+            was_down = self._ollama_down
+            self._ollama_down = False
+            self._ollama_watch.stop()
             self.ollama_label.setText("Ollama: online")
             self.ollama_hint.hide()
+            self.ollama_hint.setText("")
+            if was_down:
+                self._refresh_model_list()
             return
         text = hints.get(status, f"Ollama: {status}")
+        self._ollama_down = True
         self.ollama_label.setText(text)
         self.ollama_hint.setText(text)
         self.ollama_hint.show()
+        if not self._quitting and not self._ollama_watch.isActive():
+            self._ollama_watch.start()
+
+    def _recheck_ollama(self) -> None:
+        """Drop the serve warning once Ollama answers."""
+        if self._quitting or not self.ollama_hint.isVisible():
+            self._ollama_watch.stop()
+            return
+        self.orchestrator.check_ollama()
 
     def _show_busy(self, busy: bool) -> None:
         self._set_session_actions(not busy and self.orchestrator.accepting)
@@ -1402,17 +1834,19 @@ class MainWindow(QMainWindow):
     def _apply_accepting(self, accepting: bool) -> None:
         session = self.orchestrator.current()
         open_session = session is not None and session.status == "open"
-        self.composer.set_enabled(accepting and open_session)
-        self.end_button.setEnabled(accepting and open_session)
+        self.composer.set_input_enabled(accepting and (open_session or session is None))
+        self.act_end.setEnabled(accepting and open_session)
         self._set_session_actions(accepting and not self.orchestrator.busy)
         self._apply_grok_gate()
 
     def _set_session_actions(self, enabled: bool) -> None:
-        session = self.orchestrator.current()
-        open_session = session is not None and session.status == "open"
-        self.model_combo.setEnabled(enabled and open_session)
         self.session_combo.setEnabled(enabled)
-        self.new_button.setEnabled(enabled)
+        self.act_new.setEnabled(enabled)
+        for lane in self.composer.lanes:
+            lane.model.setEnabled(enabled)
+            lane.name_edit.setEnabled(enabled)
+            lane.session_button.setEnabled(enabled)
+            lane.close_button.setEnabled(enabled)
         self.history.can_start = enabled
         self.act_create_summary.setEnabled(enabled)
         self.act_create_prompt.setEnabled(enabled)
@@ -1447,6 +1881,7 @@ class MainWindow(QMainWindow):
         if self._quitting:
             return
         self._quitting = True
+        self._ollama_watch.stop()
         self.orchestrator.request_end(self._finish_quit)
 
     def _finish_quit(self) -> None:

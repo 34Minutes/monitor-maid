@@ -37,19 +37,17 @@ def test_enter_sends_and_ctrl_enter_adds_a_line(qapp):
     composer.show()
     qapp.processEvents()
     sent = []
-    both = []
-    composer.send_local.connect(sent.append)
-    composer.send_both.connect(lambda local, grok: both.append((local, grok)))
+    composer.sent.connect(lambda index, text: sent.append(text))
     assert composer.enter_sends.objectName() == "enterSends"
     assert composer.enter_sends.isChecked()
+    assert len(composer.lanes) == 1
     assert composer.local_edit.enter_submits is True
-    assert composer.grok_edit.enter_submits is True
+    assert composer.add_button.isVisible()
     labels = [label.text() for label in composer.findChildren(QLabel)]
     assert not any("sends both" in text or "not on PATH" in text for text in labels)
-    local_top = composer.local_edit.mapTo(composer, composer.local_edit.rect().topLeft()).y()
-    grok_top = composer.grok_edit.mapTo(composer, composer.grok_edit.rect().topLeft()).y()
-    assert abs(local_top - grok_top) <= 2
-    assert abs(composer.local_edit.height() - composer.grok_edit.height()) <= 2
+    model_top = composer.lanes[0].model.mapTo(composer, composer.lanes[0].model.rect().topLeft()).y()
+    edit_top = composer.local_edit.mapTo(composer, composer.local_edit.rect().topLeft()).y()
+    assert model_top < edit_top
 
     composer.local_edit.setPlainText("hello")
     QTest.keyClick(composer.local_edit, Qt.Key.Key_Return)
@@ -81,20 +79,22 @@ def test_enter_sends_and_ctrl_enter_adds_a_line(qapp):
     assert composer.local_edit.toPlainText() == "shift\n"
 
     _type(composer.local_edit, "both")
-    _type(composer.grok_edit, "side")
     QTest.keyClick(
         composer.local_edit,
         Qt.Key.Key_Return,
         Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
     )
-    assert both == []
     assert sent == ["hello"]
-    QTest.keyClick(
-        composer.grok_edit,
-        Qt.Key.Key_Return,
-        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
-    )
-    assert both == [("both", "side")]
+    assert composer.local_edit.toPlainText() == "both"
+    composer.add_button.click()
+    qapp.processEvents()
+    assert len(composer.lanes) == 2
+    assert composer.lanes[1].edit.enter_submits is True
+    composer.add_button.click()
+    composer.add_button.click()
+    qapp.processEvents()
+    assert len(composer.lanes) == 3
+    assert not composer.add_button.isVisible()
     composer.close()
 
 
@@ -105,14 +105,12 @@ def test_toggle_restores_ctrl_enter_to_send(qapp):
     changed = []
     sent = []
     composer.enter_mode_changed.connect(changed.append)
-    composer.send_local.connect(sent.append)
+    composer.sent.connect(lambda index, text: sent.append(text))
     composer.enter_sends.setChecked(False)
     qapp.processEvents()
     assert changed == [False]
     assert composer.local_edit.enter_submits is False
-    assert composer.grok_edit.enter_submits is False
     assert "⌘/Ctrl+Enter to send" in composer.local_edit.placeholderText()
-    assert "⌘/Ctrl+Enter to send" in composer.grok_edit.placeholderText()
 
     _type(composer.local_edit, "hello")
     QTest.keyClick(composer.local_edit, Qt.Key.Key_Return)
@@ -153,7 +151,6 @@ def test_enter_mode_is_saved(tmp_path, qapp):
     qapp.processEvents()
     assert not again.composer.enter_sends.isChecked()
     assert again.composer.local_edit.enter_submits is False
-    assert again.composer.grok_edit.enter_submits is False
     for session in db.list_sessions():
         if session.status != "closed":
             db.mark_closed(session.id)

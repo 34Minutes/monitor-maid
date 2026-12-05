@@ -27,7 +27,7 @@ def main() -> None:
     app.setOrganizationName("MonitorMaid")
     apply_theme(app)
     window = MainWindow(db)
-    window.show()
+    window.showMaximized()
     code = app.exec()
     db.close()
     raise SystemExit(code)

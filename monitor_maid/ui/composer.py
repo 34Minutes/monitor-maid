@@ -1,30 +1,69 @@
-"""Local and Grok composers. Both boxes stay visible."""
+"""One to three input lanes. Each lane picks any registered model."""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QEvent, Qt, pyqtSignal
+from dataclasses import dataclass
+
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
-    QLabel,
+    QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from monitor_maid.registry import RegisteredModel
+
+MAX_LANES = 3
+
+
+class ModelCombo(QComboBox):
+    """Model list. Opening it asks the window to refresh registered models.
+
+    The window must not rebuild this list while the popup is open. Rebuilding
+    calls clear(), which closes the popup and puts the old model back. The
+    combo's view() is often hidden even while that popup is open, so the open
+    combo is recorded on the window instead.
+    """
+
+    def showPopup(self) -> None:  # noqa: N802
+        window = self.window()
+        if window is not None:
+            window._model_popup_combo = self
+        refresh = getattr(window, "_refresh_model_list", None)
+        if callable(refresh):
+            refresh()
+        super().showPopup()
+
+    def hidePopup(self) -> None:  # noqa: N802
+        super().hidePopup()
+        window = self.window()
+        if window is None:
+            return
+        if getattr(window, "_model_popup_combo", None) is self:
+            window._model_popup_combo = None
+        if getattr(window, "_model_names_pending", False):
+            window._model_names_pending = False
+            fill = getattr(window, "_fill_model_combo", None)
+            if callable(fill):
+                fill()
+
 
 class _Edit(QPlainTextEdit):
     send = pyqtSignal()
-    send_both = pyqtSignal()
 
-    def __init__(self, *, sends_both: bool = False):
+    def __init__(self):
         super().__init__()
         self.enter_submits = True
-        self.sends_both = sends_both
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         enter = event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}
@@ -34,8 +73,6 @@ class _Edit(QPlainTextEdit):
         )
         shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
         if enter and ctrl and shift:
-            if self.sends_both:
-                self.send_both.emit()
             return
         if enter and ctrl:
             if self.enter_submits:
@@ -49,210 +86,318 @@ class _Edit(QPlainTextEdit):
         super().keyPressEvent(event)
 
 
+@dataclass
+class LaneBinding:
+    """Model session attached to one box. The wrapper session owns the history."""
+
+    started: bool = False
+    bound: bool = False
+    session_id: str = ""
+    pending_session_id: str = ""
+    always_approve: bool = False
+    model_key: str = ""
+
+
+class InputLane(QWidget):
+    """Model menu, session menu, and the text box under them."""
+
+    send = pyqtSignal()
+    action = pyqtSignal(str)
+    model_changed = pyqtSignal(str)
+    close_requested = pyqtSignal()
+
+    def __init__(self, index: int):
+        super().__init__()
+        self.index = index
+        self.binding = LaneBinding()
+        self.setObjectName(f"lane{index}")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        header = QHBoxLayout()
+        self.model = ModelCombo()
+        self.model.setObjectName(f"laneModel{index}")
+        self.model.setMinimumWidth(160)
+        self.model.setToolTip("Every model registered in the wrapper. Start it in this box.")
+        self.name_edit = QLineEdit()
+        self.name_edit.setObjectName(f"laneName{index}")
+        self.name_edit.setPlaceholderText("Session name")
+        self.name_edit.setMinimumWidth(140)
+        self.name_edit.setToolTip(
+            "Wrapper session name. Every model started from these boxes shares it, "
+            "and the history stays with it."
+        )
+        self.session_button = QToolButton()
+        self.session_button.setObjectName(f"laneSession{index}")
+        self.session_button.setText("Session")
+        self.session_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.session_button.setToolTip("Start, resume, or end the model session in this box.")
+        self.session_menu = QMenu(self.session_button)
+        self.session_button.setMenu(self.session_menu)
+        self.close_button = QPushButton("−")
+        self.close_button.setObjectName(f"laneClose{index}")
+        self.close_button.setFixedSize(22, 22)
+        self.close_button.setToolTip("Close this box and end its model session.")
+        self.close_button.clicked.connect(self.close_requested.emit)
+        self.close_button.setVisible(index > 0)
+        header.addWidget(self.model, 1)
+        header.addWidget(self.name_edit, 1)
+        header.addWidget(self.session_button)
+        header.addWidget(self.close_button)
+        layout.addLayout(header)
+        self.edit = _Edit()
+        self.edit.setObjectName("localInput" if index == 0 else f"laneInput{index}")
+        self.edit.setMinimumHeight(90)
+        layout.addWidget(self.edit, 1)
+        self.model.currentIndexChanged.connect(self._model_picked)
+        self.edit.send.connect(self.send.emit)
+        self._rebuild_menu("")
+
+    def model_key(self) -> str:
+        value = self.model.currentData()
+        return str(value) if value else ""
+
+    def _model_picked(self, _index: int) -> None:
+        key = self.model_key()
+        self._rebuild_menu(key)
+        self._apply_placeholder()
+        self.model_changed.emit(key)
+
+    def _rebuild_menu(self, key: str) -> None:
+        self.session_menu.clear()
+        self.session_menu.addAction("Start session", lambda: self.action.emit("start"))
+        self.session_menu.addAction("Resume session", lambda: self.action.emit("resume"))
+        self.session_menu.addAction("End session", lambda: self.action.emit("end"))
+        self.session_menu.addAction("Session details", lambda: self.action.emit("details"))
+        backend = key.split(":", 1)[0]
+        if backend in {"grok", "claude"}:
+            self.session_menu.addSeparator()
+            if backend == "grok":
+                self.session_menu.addAction(
+                    "Interact with local",
+                    lambda: self.action.emit("interact"),
+                )
+            self.session_menu.addAction(
+                "Export transcript…",
+                lambda: self.action.emit("export"),
+            )
+            self.session_menu.addAction(
+                "Delete session…",
+                lambda: self.action.emit("delete"),
+            )
+
+    def _apply_placeholder(self) -> None:
+        label = self.model.currentText() or "the model"
+        if self.edit.enter_submits:
+            keys = "Enter to send, ⌘/Ctrl+Enter for a new line."
+        else:
+            keys = "⌘/Ctrl+Enter to send, Enter for a new line."
+        self.edit.setPlaceholderText(
+            f"Message {label}. {keys} History stays on the wrapper session."
+        )
+
+    def set_index(self, index: int) -> None:
+        """Renumber this box after another box closes."""
+        self.index = index
+        self.setObjectName(f"lane{index}")
+        self.model.setObjectName(f"laneModel{index}")
+        self.name_edit.setObjectName(f"laneName{index}")
+        self.session_button.setObjectName(f"laneSession{index}")
+        self.close_button.setObjectName(f"laneClose{index}")
+        self.edit.setObjectName("localInput" if index == 0 else f"laneInput{index}")
+        self.close_button.setVisible(index > 0)
+
+
 class Composer(QFrame):
-    send_local = pyqtSignal(str)
-    send_grok = pyqtSignal(str)
-    send_both = pyqtSignal(str, str)
-    ask_grok = pyqtSignal()
-    interact = pyqtSignal()
+    """Input boxes on the right, under history. One is visible until the plus is used."""
+
+    sent = pyqtSignal(int, str)
+    action = pyqtSignal(int, str)
+    model_changed = pyqtSignal(int, str)
     enter_mode_changed = pyqtSignal(bool)
+    session_name_changed = pyqtSignal(str)
+    lane_close = pyqtSignal(int)
 
     def __init__(self):
         super().__init__()
         self.setObjectName("composer")
         self.setFrameShape(QFrame.Shape.NoFrame)
+        self._models: list[RegisteredModel] = []
+        self.lanes: list[InputLane] = []
+        self._syncing_name = False
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
-        self.local_edit = _Edit()
-        self.local_edit.setObjectName("localInput")
-        self.local_edit.setMinimumHeight(90)
-        self.grok_edit = _Edit(sends_both=True)
-        self.grok_edit.setObjectName("grokInput")
-        self.grok_edit.setMinimumHeight(90)
-        self.enter_sends = QCheckBox("Enter sends")
-        self.enter_sends.setObjectName("enterSends")
-        self.enter_sends.setChecked(True)
-        self.enter_sends.setToolTip(
-            "Applies to both boxes. When on, Enter submits and ⌘/Ctrl+Enter starts a new line. "
-            "When off, ⌘/Ctrl+Enter submits and Enter starts a new line."
-        )
-        local_wrap = QWidget()
-        local_col = QVBoxLayout(local_wrap)
-        local_col.setContentsMargins(0, 0, 0, 0)
-        local_label = QLabel("Local model")
-        local_label.setObjectName("dotLocal")
-        local_col.addWidget(local_label)
-        local_col.addWidget(self.local_edit, 1)
-        self.local_button = QPushButton("Ask Local")
-        self.local_button.setObjectName("askLocal")
-        self.local_button.setToolTip(
-            "Send this box to the local model. Grok is not part of this."
-        )
-        local_col.addWidget(self.local_button)
-        local_col.addWidget(self.enter_sends)
-        self._grok_column = QWidget()
-        self._grok_column.setObjectName("grokColumn")
-        grok_col = QVBoxLayout(self._grok_column)
-        grok_col.setContentsMargins(0, 0, 0, 0)
-        self.grok_label = QLabel("Grok")
-        self.grok_label.setObjectName("dotGrok")
-        grok_col.addWidget(self.grok_label)
-        grok_col.addWidget(self.grok_edit, 1)
-        grok_buttons = QHBoxLayout()
-        grok_buttons.setContentsMargins(0, 0, 0, 0)
-        self.ask_grok_button = QPushButton("Ask Grok")
-        self.ask_grok_button.setObjectName("askGrok")
-        self.ask_grok_button.setToolTip(
-            "Send this box to Grok Build. The local model is not part of this. "
-            "Checked history rows are included."
-        )
-        self.interact_button = QPushButton("Interact with Local")
-        self.interact_button.setObjectName("interactLocal")
-        self._interact_tip = (
-            "Ask Grok for a task the local model should do, run any host commands, "
-            "and send those command results back to Grok. Repeats up to Forward N."
-        )
-        self.interact_button.setToolTip(self._interact_tip)
-        grok_buttons.addWidget(self.ask_grok_button)
-        grok_buttons.addWidget(self.interact_button)
-        grok_buttons.addStretch(1)
-        grok_col.addLayout(grok_buttons)
-        # Same height as Enter sends, so both editors share the column equally.
-        self._grok_pad = QWidget()
-        self._grok_pad.setObjectName("grokFooterPad")
-        grok_col.addWidget(self._grok_pad)
+        row = QHBoxLayout()
         self.input_split = QSplitter(Qt.Orientation.Horizontal)
         self.input_split.setObjectName("inputSplit")
         self.input_split.setChildrenCollapsible(False)
         self.input_split.setHandleWidth(8)
-        self.input_split.addWidget(local_wrap)
-        self.input_split.addWidget(self._grok_column)
-        self.input_split.setStretchFactor(0, 1)
-        self.input_split.setStretchFactor(1, 1)
-        root.addWidget(self.input_split)
-
-        self.local_button.clicked.connect(self._send_local)
-        self.ask_grok_button.clicked.connect(self.ask_grok.emit)
-        self.interact_button.clicked.connect(self.interact.emit)
-        self.local_edit.send.connect(self._send_local)
-        self.grok_edit.send.connect(self._send_grok)
-        self.grok_edit.send_both.connect(self._send_both)
+        row.addWidget(self.input_split, 1)
+        self.add_button = QPushButton("+")
+        self.add_button.setObjectName("addInput")
+        self.add_button.setFixedWidth(36)
+        self.add_button.setToolTip("Add an input box. Three is the maximum.")
+        self.add_button.clicked.connect(self.add_lane)
+        row.addWidget(self.add_button)
+        root.addLayout(row)
+        self.enter_sends = QCheckBox("Enter sends")
+        self.enter_sends.setObjectName("enterSends")
+        self.enter_sends.setChecked(True)
+        self.enter_sends.setToolTip(
+            "Applies to every box. When on, Enter submits and ⌘/Ctrl+Enter starts a new line. "
+            "When off, ⌘/Ctrl+Enter submits and Enter starts a new line."
+        )
+        root.addWidget(self.enter_sends)
         self.enter_sends.toggled.connect(self._on_enter_toggled)
-        self.enter_sends.installEventFilter(self)
-        self._grok_available = True
-        self._inputs_enabled = True
-        self._interact_enabled = False
-        self._syncing_pad = False
-        self._apply_enter_mode(True)
-        self._apply_input_enabled()
-        self._sync_grok_pad()
+        self.add_lane()
+
+    @property
+    def local_edit(self) -> _Edit:
+        """The first box. History seeding writes the draft here."""
+        return self.lanes[0].edit
+
+    def add_lane(self) -> InputLane | None:
+        if len(self.lanes) >= MAX_LANES:
+            self.add_button.hide()
+            return None
+        index = len(self.lanes)
+        lane = InputLane(index)
+        lane.edit.enter_submits = self.enter_sends.isChecked()
+        lane.send.connect(lambda lane=lane: self._send_lane(lane))
+        lane.action.connect(lambda name, lane=lane: self.action.emit(lane.index, name))
+        lane.model_changed.connect(lambda key, lane=lane: self.model_changed.emit(lane.index, key))
+        lane.name_edit.textChanged.connect(self._lane_name_edited)
+        lane.close_requested.connect(lambda lane=lane: self.lane_close.emit(lane.index))
+        shared = self.session_name()
+        self.lanes.append(lane)
+        self.input_split.addWidget(lane)
+        self.input_split.setStretchFactor(index, 1)
+        self._fill_lane(lane, prefer_key="")
+        if shared:
+            self.set_session_name(shared)
+        lane._apply_placeholder()
+        if len(self.lanes) >= MAX_LANES:
+            self.add_button.hide()
+        else:
+            self.add_button.show()
+        return lane
+
+    def remove_lane(self, index: int) -> None:
+        """Remove a box other than the first. The caller ends its model session first."""
+        if index <= 0 or index >= len(self.lanes):
+            return
+        lane = self.lanes.pop(index)
+        lane.setParent(None)
+        lane.deleteLater()
+        for position, remaining in enumerate(self.lanes):
+            remaining.set_index(position)
+            self.input_split.setStretchFactor(position, 1)
+        if len(self.lanes) < MAX_LANES:
+            self.add_button.show()
+
+    def set_models(self, models: list[RegisteredModel]) -> None:
+        self._models = list(models)
+        for lane in self.lanes:
+            self._fill_lane(lane, prefer_key=lane.model_key())
+
+    def session_name(self) -> str:
+        """Name typed in the boxes. The same text is on every box."""
+        if not self.lanes:
+            return ""
+        return self.lanes[0].name_edit.text()
+
+    def set_session_name(self, name: str) -> None:
+        """Show this wrapper name on every box without treating it as a new edit."""
+        target = " ".join(name.split())
+        self._syncing_name = True
+        try:
+            for lane in self.lanes:
+                if " ".join(lane.name_edit.text().split()) != target:
+                    lane.name_edit.setText(name)
+        finally:
+            self._syncing_name = False
+
+    def _lane_name_edited(self, text: str) -> None:
+        if self._syncing_name:
+            return
+        self.set_session_name(text)
+        self.session_name_changed.emit(text)
+
+    def model_at(self, index: int) -> RegisteredModel | None:
+        if index < 0 or index >= len(self.lanes):
+            return None
+        key = self.lanes[index].model_key()
+        for model in self._models:
+            if model.key == key:
+                return model
+        return None
 
     def set_enter_submits(self, enabled: bool) -> None:
-        """Choose Enter-to-send without treating it as a user toggle."""
         self.enter_sends.blockSignals(True)
         self.enter_sends.setChecked(enabled)
         self.enter_sends.blockSignals(False)
         self._apply_enter_mode(enabled)
 
-    def set_interact_enabled(self, enabled: bool) -> None:
-        self._interact_enabled = enabled
-        self.interact_button.setEnabled(enabled)
-        self.interact_button.setToolTip(
-            self._interact_tip
-            if enabled
-            else (
-                "Open a local session, and have the grok command on PATH, "
-                "to use Interact with Local."
-            )
-        )
+    def set_input_enabled(self, enabled: bool) -> None:
+        for lane in self.lanes:
+            lane.edit.setEnabled(enabled)
+        self.enter_sends.setEnabled(enabled)
 
-    def set_grok_available(self, available: bool) -> None:
-        self._grok_available = available
-        self._apply_input_enabled()
+    def focus_lane(self, index: int) -> None:
+        if 0 <= index < len(self.lanes):
+            self.lanes[index].edit.setFocus()
 
-    def set_enabled(self, enabled: bool) -> None:
-        self._inputs_enabled = enabled
-        self._apply_input_enabled()
+    def restore(self, index: int, text: str) -> None:
+        if 0 <= index < len(self.lanes):
+            self.lanes[index].edit.setPlainText(text)
+            self.lanes[index].edit.setFocus()
+
+    def _fill_lane(self, lane: InputLane, *, prefer_key: str) -> None:
+        # Leave an open menu alone. The click has not been committed yet, and
+        # clear() would discard it. hidePopup applies the new list afterwards.
+        window = lane.model.window()
+        if getattr(window, "_model_popup_combo", None) is lane.model:
+            window._model_names_pending = True
+            return
+        lane.model.blockSignals(True)
+        lane.model.clear()
+        for model in self._models:
+            lane.model.addItem(model.label, model.key)
+        index = self._preferred_index(lane.model, prefer_key)
+        if index >= 0:
+            lane.model.setCurrentIndex(index)
+        lane.model.blockSignals(False)
+        lane._rebuild_menu(lane.model_key())
+        lane._apply_placeholder()
+
+    def _preferred_index(self, combo: QComboBox, prefer_key: str) -> int:
+        """Keep this box on the model it already chose.
+
+        A later model list can replace the plain "Grok" entry with named Grok
+        models. That box stays on Grok. It does not jump back to the first
+        Ollama model, which is what the other box may still be using.
+        """
+        if prefer_key:
+            found = combo.findData(prefer_key)
+            if found >= 0:
+                return found
+            backend = prefer_key.split(":", 1)[0]
+            for index in range(combo.count()):
+                if str(combo.itemData(index) or "").startswith(f"{backend}:"):
+                    return index
+        return 0 if combo.count() else -1
+
+    def _send_lane(self, lane: InputLane) -> None:
+        text = lane.edit.toPlainText()
+        if not text.strip():
+            return
+        lane.edit.clear()
+        self.sent.emit(lane.index, text)
 
     def _on_enter_toggled(self, checked: bool) -> None:
         self._apply_enter_mode(checked)
         self.enter_mode_changed.emit(checked)
 
     def _apply_enter_mode(self, enter_submits: bool) -> None:
-        self.local_edit.enter_submits = enter_submits
-        self.grok_edit.enter_submits = enter_submits
-        if enter_submits:
-            self.local_edit.setPlaceholderText(
-                "Message the local model. It cannot see Grok.  "
-                "Enter to send, ⌘/Ctrl+Enter for a new line."
-            )
-            self.grok_edit.setPlaceholderText(
-                "Your own question to Grok Build. It is not added to the local model's task. "
-                "Enter to send, ⌘/Ctrl+Enter for a new line."
-            )
-        else:
-            self.local_edit.setPlaceholderText(
-                "Message the local model. It cannot see Grok.  "
-                "⌘/Ctrl+Enter to send, Enter for a new line."
-            )
-            self.grok_edit.setPlaceholderText(
-                "Your own question to Grok Build. It is not added to the local model's task. "
-                "⌘/Ctrl+Enter to send, Enter for a new line."
-            )
-
-    def showEvent(self, event) -> None:  # noqa: N802
-        super().showEvent(event)
-        self._sync_grok_pad()
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        self._sync_grok_pad()
-
-    def eventFilter(self, watched, event):  # noqa: N802
-        if watched is self.enter_sends and event.type() == QEvent.Type.Resize:
-            self._sync_grok_pad()
-        return super().eventFilter(watched, event)
-
-    def _sync_grok_pad(self) -> None:
-        if self._syncing_pad:
-            return
-        height = self.enter_sends.height() or self.enter_sends.sizeHint().height()
-        if height <= 0 or self._grok_pad.height() == height:
-            return
-        self._syncing_pad = True
-        try:
-            self._grok_pad.setFixedHeight(height)
-        finally:
-            self._syncing_pad = False
-
-    def _apply_input_enabled(self) -> None:
-        self.local_edit.setEnabled(self._inputs_enabled)
-        self.local_button.setEnabled(self._inputs_enabled)
-        self.enter_sends.setEnabled(self._inputs_enabled)
-        grok_on = self._inputs_enabled and self._grok_available
-        self.grok_edit.setEnabled(grok_on)
-        self.ask_grok_button.setEnabled(grok_on)
-        self.interact_button.setEnabled(self._interact_enabled)
-
-    def _send_local(self) -> None:
-        text = self.local_edit.toPlainText()
-        if not text.strip():
-            return
-        self.local_edit.clear()
-        self.send_local.emit(text)
-
-    def _send_grok(self) -> None:
-        text = self.grok_edit.toPlainText()
-        if not text.strip():
-            return
-        self.grok_edit.clear()
-        self.send_grok.emit(text)
-
-    def _send_both(self) -> None:
-        local = self.local_edit.toPlainText()
-        grok = self.grok_edit.toPlainText()
-        if not local.strip() and not grok.strip():
-            return
-        self.local_edit.clear()
-        self.grok_edit.clear()
-        self.send_both.emit(local, grok)
+        for lane in self.lanes:
+            lane.edit.enter_submits = enter_submits
+            lane._apply_placeholder()

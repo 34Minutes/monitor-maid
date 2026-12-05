@@ -10,13 +10,17 @@ from monitor_maid.models import CommandRecord, Prompt, Session, Summary, Turn, d
 def _actor_line(turn: Turn) -> str:
     label = display_actor(turn.actor, turn.kind, turn.visible_to_local, turn.metadata)
     note = ""
-    if turn.actor == "grok" or (turn.actor == "user" and not turn.visible_to_local):
+    if turn.actor in {"grok", "claude"} or (turn.actor == "user" and not turn.visible_to_local):
         note = " (not visible to the local model)"
     return f"{label}{note} — {turn.created_at}"
 
 
 def _prompt_author(prompt: Prompt) -> str:
-    return "Grok" if prompt.author == "grok" else "Local model"
+    if prompt.author == "grok":
+        return "Grok"
+    if prompt.author == "claude":
+        return "Claude"
+    return "Local model"
 
 
 def session_to_markdown(

@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 NO_SUBSTANTIAL = "No substantial discussion."
 
-ACTORS = ("user", "local_llm", "grok", "system")
+ACTORS = ("user", "local_llm", "grok", "claude", "system")
 EXECUTION_MODES = ("manual", "auto_n", "automatic")
 MODE_LABELS = {
     "manual": "Manual approval",
@@ -44,9 +44,14 @@ def display_actor(
         return "Host"
     if kind in {"review", "verification", "refusal"} or actor == "grok":
         return "Grok"
+    if actor == "claude":
+        return "Claude"
     if actor == "user" and kind == "relay":
         return "You → local model"
     if actor == "user" and not visible_to_local:
+        channel = str((metadata or {}).get("channel") or "")
+        if channel == "claude":
+            return "You → Claude"
         return "You → Grok"
     if actor == "user":
         return "You"
@@ -202,6 +207,14 @@ class Job:
     on_done: Callable[[], None] | None = None
     reply_kind: str = "message"
     store_notes: bool = True
+    # Set when a lane sends to Grok or Claude. Empty means the stored grok config.
+    agent: str = ""
+    agent_model: str = ""
+    agent_resume: str | None = None
+    agent_new_id: str | None = None
+    agent_approve: bool = False
+    agent_cwd: str = ""
+    lane: int = -1
 
 
 @dataclass

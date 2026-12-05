@@ -44,6 +44,13 @@ from monitor_maid.grok_build import (
     save_config,
 )
 from monitor_maid.grok_build import grok_available
+from monitor_maid.claude_build import (
+    ClaudeBuildError,
+    config_path as claude_config_path,
+    load_config as load_claude_config,
+    run_prompt as run_claude_prompt,
+    save_config as save_claude_config,
+)
 from monitor_maid.instructions import parse_instructions, parse_prompts, parse_relays, scrub_relay
 from monitor_maid.models import (
     NO_SUBSTANTIAL,
@@ -114,6 +121,7 @@ class Orchestrator(QObject):
         self._stream_ticket = 0
         self._ticket = 0
         self._worker_live = False
+        self._health_live = False
         self._background = True
         self._cb_ok: Callable | None = None
         self._cb_err: Callable | None = None
@@ -131,21 +139,30 @@ class Orchestrator(QObject):
         self._after_relays: Callable[[], None] | None = None
         self._review_text: str | None = None
         self._interact_rounds = 0
+        self._retry_agent: dict | None = None
 
     def current(self) -> Session | None:
         if not self.session_id:
             return None
         return self.db.get_session(self.session_id)
 
-    def new_session(self, ollama_model: str | None = None, cwd: str | None = None) -> Session:
+    def new_session(
+        self,
+        ollama_model: str | None = None,
+        cwd: str | None = None,
+        title: str | None = None,
+    ) -> Session:
         settings = Settings.load(self.db)
         model = (ollama_model or "").strip() or settings.ollama_model
         if (ollama_model or "").strip() and settings.ollama_model != model:
             settings.ollama_model = model
             settings.save(self.db)
         folder = (cwd or "").strip() or self.launch_cwd
+        cleaned = " ".join((title or "").split()) or "New session"
+        if len(cleaned) > 120:
+            cleaned = cleaned[:117] + "..."
         session = self.db.create_session(
-            title="New session",
+            title=cleaned,
             execution_mode=settings.default_execution_mode,
             auto_limit=settings.default_auto_limit,
             grok_relay_mode=settings.default_grok_relay_mode,
@@ -271,6 +288,38 @@ class Orchestrator(QObject):
         self._enqueue(Job(kind="grok", grok_text=cleaned, allow_relay=False))
         return True
 
+    def submit_agent(
+        self,
+        text: str,
+        *,
+        backend: str,
+        model: str,
+        resume_id: str | None,
+        new_session_id: str | None,
+        always_approve: bool,
+        cwd: str,
+        lane: int,
+    ) -> bool:
+        """Send one box to Grok or Claude. The wrapper session stores the turn."""
+        cleaned = text.strip()
+        if backend not in {"grok", "claude"} or not cleaned or not self._can_submit():
+            return False
+        self._enqueue(
+            Job(
+                kind=backend,
+                grok_text=cleaned,
+                allow_relay=False,
+                agent=backend,
+                agent_model=model,
+                agent_resume=resume_id or None,
+                agent_new_id=new_session_id or None,
+                agent_approve=always_approve,
+                agent_cwd=cwd,
+                lane=lane,
+            )
+        )
+        return True
+
     def submit_both(self, local_text: str, grok_text: str) -> bool:
         local_clean = local_text.strip()
         grok_clean = grok_text.strip()
@@ -338,8 +387,9 @@ class Orchestrator(QObject):
             kind = "local"
         else:
             kind = "grok"
+        extra = {} if kind == "local" else dict(self._retry_agent or {})
         self._retry_kinds.clear()
-        self._enqueue(Job(kind=f"{kind}_retry", session_id=self._retry_session))
+        self._enqueue(Job(kind=f"{kind}_retry", session_id=self._retry_session, **extra))
         return True
 
     def request_summary(self) -> bool:
@@ -360,22 +410,32 @@ class Orchestrator(QObject):
         """
         return seed_draft(self._reload_items(items))
 
-    def rename_session(self, title: str) -> bool:
-        """Keep a name the user chose. Later messages do not replace it."""
+    def rename_session(self, title: str, *, announce: bool = True) -> bool:
+        """Keep a name the user chose. Later messages do not replace it.
+
+        Live edits from an input box pass announce=False so the toolbar updates
+        without a status line on every keystroke.
+        """
         session = self.current()
         if session is None:
-            self.status_message.emit("Open a session first.")
+            if announce:
+                self.status_message.emit("Open a session first.")
             return False
         cleaned = " ".join(title.split())
         if not cleaned:
-            self.status_message.emit("Type a name for the session.")
+            if announce:
+                self.status_message.emit("Type a name for the session.")
             return False
         if len(cleaned) > 120:
             cleaned = cleaned[:117] + "..."
         if cleaned != session.title:
             self.db.update_session(session.id, title=cleaned)
-            self._emit_session()
-        self.status_message.emit("Session renamed.")
+            if announce:
+                self._emit_session()
+            else:
+                self.sessions_changed.emit()
+        if announce:
+            self.status_message.emit("Session renamed.")
         return True
 
     def request_end(
@@ -426,6 +486,9 @@ class Orchestrator(QObject):
         self.db.set_running(False, self.session_id)
 
     def check_ollama(self) -> None:
+        if self._health_live:
+            return
+        self._health_live = True
         settings = Settings.load(self.db)
         client = OllamaClient(settings.ollama_url)
 
@@ -499,7 +562,7 @@ class Orchestrator(QObject):
                 self._start_local(job.session_id or "", self._then_grok)
             elif job.kind == "interact":
                 self._start_interact(job.session_id or "")
-            elif job.kind == "grok":
+            elif job.kind in {"grok", "claude"}:
                 self._prepare_turns(job)
                 self._start_grok(
                     job.session_id or "",
@@ -541,13 +604,17 @@ class Orchestrator(QObject):
                 metadata={"channel": "local"},
             )
         if job.grok_text:
+            channel = job.agent if job.agent in {"grok", "claude"} else "grok"
+            metadata: dict = {"channel": channel}
+            if job.agent_model:
+                metadata["model"] = job.agent_model
             self.db.add_turn(
                 sid,
                 actor="user",
                 kind="message",
                 content=job.grok_text,
                 visible_to_local=False,
-                metadata={"channel": "grok"},
+                metadata=metadata,
             )
         self.transcript_changed.emit()
         self.sessions_changed.emit()
@@ -620,6 +687,7 @@ class Orchestrator(QObject):
             gen = self._grok_gen
         if gen != self._grok_gen:
             return
+        self._capture_retry_agent()
         text = prompt if prompt is not None else self._latest_grok_prompt(sid)
         if not text.strip():
             self._notice(sid, "There was no prompt to send to Grok Build.")
@@ -656,25 +724,31 @@ class Orchestrator(QObject):
         if gen != self._grok_gen:
             return
         self._retry_kinds.discard("grok")
+        if result.session_id and self._retry_agent:
+            self._retry_agent["agent_resume"] = result.session_id
+            self._retry_agent["agent_new_id"] = None
         shown = result.display or result.text
         if result.refused:
             self.db.add_turn(
                 sid,
-                actor="grok",
+                actor=self._agent_backend(),
                 kind="refusal",
-                content=shown or "Grok refused the request.",
+                content=shown or f"{self._agent_label()} refused the request.",
                 visible_to_local=False,
             )
             self.transcript_changed.emit()
-            self.status_message.emit("Grok refused the request. Nothing was forwarded.")
+            self.status_message.emit(
+                f"{self._agent_label()} refused the request. Nothing was forwarded."
+            )
             on_complete()
             return
-        self._add_model_reply(sid, shown, "grok", unmarked_kind=reply_kind)
+        self._add_model_reply(sid, shown, self._agent_backend(), unmarked_kind=reply_kind)
+        label = self._agent_label()
         if result.session_id:
-            self.status_message.emit(f"Grok Build session {result.session_id}")
+            self.status_message.emit(f"{label} session {result.session_id}")
         else:
             self.status_message.emit(
-                "Grok Build finished without a session id. Use streaming-json to capture one."
+                f"{label} finished without a session id. Use streaming output to capture one."
             )
         if offer_followup and result.session_id:
             self.follow_up.emit(result.session_id)
@@ -705,7 +779,7 @@ class Orchestrator(QObject):
         partial = getattr(exc, "text", "") or ""
         if partial.strip():
             self._add_model_reply(sid, partial, "grok")
-        self._notice(sid, f"Grok request failed: {exc}")
+        self._notice(sid, f"{self._agent_label()} request failed: {exc}")
         on_complete()
 
     def _begin_instructions(
@@ -1330,13 +1404,13 @@ class Orchestrator(QObject):
     ):
         """Store a model reply. A prompt record is written only for a closed prompt fence."""
         bodies = parse_prompts(text)
-        stored_author = "grok" if author == "grok" else "local_llm"
+        stored_author = author if author in {"grok", "claude"} else "local_llm"
         turn = self.db.add_turn(
             sid,
             actor=stored_author,
             kind="prompt" if bodies else unmarked_kind,
             content=text,
-            visible_to_local=stored_author != "grok",
+            visible_to_local=stored_author == "local_llm",
         )
         for body in bodies:
             self.db.add_prompt(sid, normalise_prompt(body), author=stored_author)
@@ -1551,7 +1625,54 @@ class Orchestrator(QObject):
                 return turn.content
         return ""
 
+    def _agent_backend(self) -> str:
+        job = self._job
+        if job and job.agent == "claude":
+            return "claude"
+        return "grok"
+
+    def _agent_label(self) -> str:
+        return "Claude" if self._agent_backend() == "claude" else "Grok Build"
+
+    def _capture_retry_agent(self) -> None:
+        job = self._job
+        if job is None or job.agent not in {"grok", "claude"}:
+            return
+        self._retry_agent = {
+            "agent": job.agent,
+            "agent_model": job.agent_model,
+            "agent_resume": job.agent_resume,
+            "agent_new_id": job.agent_new_id,
+            "agent_approve": job.agent_approve,
+            "agent_cwd": job.agent_cwd,
+            "lane": job.lane,
+        }
+
     def _spec_for(self, prompt: str, *, bind: bool) -> RunSpec:
+        job = self._job
+        if job and job.agent in {"grok", "claude"}:
+            resume = job.agent_resume if bind and job.agent_resume else None
+            new_id = None if resume else (job.agent_new_id if bind else None)
+            if job.agent == "claude":
+                from monitor_maid.claude_build import RunSpec as ClaudeSpec
+
+                return ClaudeSpec(
+                    cwd=(job.agent_cwd or self.cwd).strip(),
+                    prompt=prompt,
+                    resume_id=resume,
+                    new_session_id=new_id,
+                    model=job.agent_model.strip() or None,
+                    always_approve=job.agent_approve,
+                )
+            return RunSpec(
+                cwd=(job.agent_cwd or self.cwd).strip(),
+                prompt=prompt,
+                resume_id=resume,
+                new_session_id=new_id,
+                model=job.agent_model.strip() or None,
+                always_approve=job.agent_approve,
+                output_format="streaming-json",
+            )
         config = load_config(self.grok_config_file())
         cwd = config.cwd.strip() or self.cwd
         resume = None
@@ -1578,12 +1699,32 @@ class Orchestrator(QObject):
         )
 
     def _remember_session(self, session_id: str) -> None:
+        job = self._job
+        if job and job.agent == "claude":
+            path = claude_config_path(self.db.path)
+            config = load_claude_config(path)
+            config.session_id = session_id
+            config.bound = True
+            config.pending_session_id = ""
+            if job.agent_cwd:
+                config.cwd = job.agent_cwd
+            if job.agent_model:
+                config.model = job.agent_model
+            config.always_approve = job.agent_approve
+            save_claude_config(config, path)
+            return
         path = self.grok_config_file()
         config = load_config(path)
         config.session_id = session_id
         config.bound = True
         config.pending_session_id = ""
-        if not config.cwd:
+        if job and job.agent == "grok":
+            if job.agent_cwd:
+                config.cwd = job.agent_cwd
+            if job.agent_model:
+                config.model = job.agent_model
+            config.always_approve = job.agent_approve
+        elif not config.cwd:
             config.cwd = self.cwd
         save_config(config, path)
 
@@ -1598,21 +1739,33 @@ class Orchestrator(QObject):
             content=f"Grok Build session: {config.session_id}",
             visible_to_local=True,
         )
+        claude = load_claude_config(claude_config_path(self.db.path))
+        if claude.bound and claude.session_id:
+            self.db.add_turn(
+                sid,
+                actor="system",
+                kind="message",
+                content=f"Claude session: {claude.session_id}",
+                visible_to_local=True,
+            )
 
     def _run_grok(self, prompt: str, *, bind: bool, on_ok, on_err) -> None:
         try:
             spec = self._spec_for(prompt, bind=bind)
-        except GrokBuildError as exc:
+        except (GrokBuildError, ClaudeBuildError) as exc:
             on_err(exc)
             return
         self._stream_ticket += 1
         ticket = self._stream_ticket
-        self.status_message.emit("Grok Build is running…")
+        claude = self._agent_backend() == "claude"
+        self.status_message.emit("Claude is running…" if claude else "Grok Build is running…")
 
         def on_update(snapshot: str) -> None:
             self._bridge.grok_chunk.emit(ticket, snapshot)
 
         def work() -> RunResult:
+            if claude:
+                return run_claude_prompt(spec, on_update)
             return run_prompt(spec, on_update)
 
         def ok(result: RunResult) -> None:
@@ -1684,15 +1837,12 @@ class Orchestrator(QObject):
         self._cb_err = None
 
     def _on_health(self, models: object, error: object) -> None:
+        self._health_live = False
         if error is not None:
             kind = getattr(error, "kind", "offline")
             self.ollama_status.emit(str(kind))
             return
         self.ollama_status.emit("online")
-        if isinstance(models, list):
-            self.status_message.emit(
-                "Ollama online. Models: " + (", ".join(models) if models else "(none pulled)")
-            )
 
     def _notice(self, sid: str | None, text: str) -> None:
         if not sid:

@@ -375,7 +375,7 @@ class Database:
         metadata: dict | None = None,
     ) -> Turn:
         # Grok never enters the local model's context, even if a caller asks.
-        if actor == "grok":
+        if actor in {"grok", "claude"}:
             visible_to_local = False
         now = utc_now()
         seq_row = self._conn.execute(
@@ -441,7 +441,7 @@ class Database:
     def add_prompt(self, session_id: str, content: str, author: str = "local_llm") -> Prompt:
         now = utc_now()
         prompt_id = _new_id()
-        stored_author = author if author in {"local_llm", "grok"} else "local_llm"
+        stored_author = author if author in {"local_llm", "grok", "claude"} else "local_llm"
         self._conn.execute(
             "INSERT INTO prompts (id, session_id, content, created_at, author) "
             "VALUES (?, ?, ?, ?, ?)",

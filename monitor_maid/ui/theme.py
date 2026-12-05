@@ -116,6 +116,7 @@ QFrame#bubble {
 QFrame#bubble[role="user"] { background: #1c2838; border-left-color: #8eb6ff; }
 QFrame#bubble[role="local_llm"] { background: #182820; border-left-color: #8fceb0; }
 QFrame#bubble[role="grok"] { background: #2a2233; border-left-color: #d7a6f5; }
+QFrame#bubble[role="claude"] { background: #2c261c; border-left-color: #e0a56a; }
 QFrame#bubble[role="relay"] { background: #1c2838; border-left-color: #6f93cc; }
 QFrame#bubble[role="summary"] { background: #2c2618; border-left-color: #e0b15a; }
 QFrame#bubble[role="prompt"], QFrame#bubble[role="conclusion"] { background: #2c2218; border-left-color: #e09a62; }
@@ -162,6 +163,7 @@ QLabel#chatSearchCount {
 QLabel#dotUser { color: #8eb6ff; background: transparent; }
 QLabel#dotLocal { color: #8fceb0; background: transparent; }
 QLabel#dotGrok { color: #d7a6f5; background: transparent; }
+QLabel#dotClaude { color: #e0a56a; background: transparent; }
 QLabel#dotHost { color: #e07a72; background: transparent; }
 """
 
