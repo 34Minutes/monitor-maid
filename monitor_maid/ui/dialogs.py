@@ -336,6 +336,17 @@ class SettingsDialog(QDialog):
         self.ollama_timeout = QSpinBox()
         self.ollama_timeout.setRange(10, 3600)
         self.ollama_timeout.setValue(settings.ollama_timeout)
+        self.ollama_num_ctx = QSpinBox()
+        self.ollama_num_ctx.setRange(0, 1_048_576)
+        self.ollama_num_ctx.setSingleStep(4096)
+        self.ollama_num_ctx.setSpecialValueText("Automatic")
+        self.ollama_num_ctx.setValue(settings.ollama_num_ctx)
+        self.ollama_num_ctx.setToolTip(
+            "How many tokens of chat Ollama keeps. Ollama silently drops the start of a "
+            "longer chat. Automatic keeps a context the model's Modelfile sets, and "
+            "otherwise uses the model's own limit, up to 16384. A larger context uses "
+            "more memory."
+        )
         refresh = QPushButton("Refresh models")
         refresh.clicked.connect(self._refresh_models)
         model_row = QWidget()
@@ -380,6 +391,7 @@ class SettingsDialog(QDialog):
         form.addRow("Ollama model", model_row)
         form.addRow("", self.model_note)
         form.addRow("Ollama timeout (s)", self.ollama_timeout)
+        form.addRow("Ollama context (tokens)", self.ollama_num_ctx)
         form.addRow("Default execution", self.exec_mode)
         form.addRow("Auto limit N", self.auto_limit)
         form.addRow("Default hand-offs", self.relay_mode)
@@ -427,6 +439,7 @@ class SettingsDialog(QDialog):
             ollama_url=self.ollama_url.text().strip(),
             ollama_model=self.ollama_model.currentText().strip(),
             ollama_timeout=self.ollama_timeout.value(),
+            ollama_num_ctx=self.ollama_num_ctx.value(),
             xai_api_key=self._kept_xai.xai_api_key,
             xai_model=self._kept_xai.xai_model,
             xai_base_url=self._kept_xai.xai_base_url,

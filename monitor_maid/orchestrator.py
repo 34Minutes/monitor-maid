@@ -662,7 +662,7 @@ class Orchestrator(QObject):
             return
         self._health_live = True
         settings = Settings.load(self.db)
-        client = OllamaClient(settings.ollama_url)
+        client = OllamaClient(settings.ollama_url, settings.ollama_num_ctx)
 
         def work() -> None:
             try:
@@ -923,7 +923,7 @@ class Orchestrator(QObject):
         session = self.db.get_session(sid)
         model = agent.model or (session.ollama_model if session else "") or settings.ollama_model
         messages = build_local_messages(self.db.list_turns(sid), cwd=self.cwd, agent=agent.handle)
-        client = OllamaClient(settings.ollama_url)
+        client = OllamaClient(settings.ollama_url, settings.ollama_num_ctx)
         timeout = settings.ollama_timeout
         who = "the local model" if agent.handle == "local" else f"@{agent.handle}"
         self.status_message.emit(f"Waiting for {who} ({model})…")
@@ -1656,7 +1656,7 @@ class Orchestrator(QObject):
         settings = Settings.load(self.db)
         model = session.ollama_model if session.ollama_model else settings.ollama_model
         messages = summary_messages(self.db.list_turns(sid), cwd=self.cwd)
-        client = OllamaClient(settings.ollama_url)
+        client = OllamaClient(settings.ollama_url, settings.ollama_num_ctx)
         timeout = settings.summary_timeout
 
         def work() -> LLMReply:
@@ -1684,7 +1684,7 @@ class Orchestrator(QObject):
         settings = Settings.load(self.db)
         model = session.ollama_model if session.ollama_model else settings.ollama_model
         messages = prompt_messages(self.db.list_turns(sid), cwd=self.cwd)
-        client = OllamaClient(settings.ollama_url)
+        client = OllamaClient(settings.ollama_url, settings.ollama_num_ctx)
         timeout = settings.summary_timeout
 
         def work() -> LLMReply:
@@ -1792,7 +1792,7 @@ class Orchestrator(QObject):
         session = self.db.get_session(sid)
         model = session.ollama_model if session and session.ollama_model else settings.ollama_model
         messages = summary_messages(self.db.list_turns(sid), cwd=self.cwd)
-        client = OllamaClient(settings.ollama_url)
+        client = OllamaClient(settings.ollama_url, settings.ollama_num_ctx)
         timeout = settings.summary_timeout
 
         def work() -> LLMReply:

@@ -26,7 +26,7 @@ Branch `agent-refactor`, not pushed, not merged to `main`.
 - `2e85679`: the agent refactor described below.
 - Uncommitted on 2026-12-05: real-model fixes, whole-session summaries, and the MCP server.
 
-112 tests pass.
+113 tests pass.
 
 **Tested against real models on 2026-12-05** (Claude `haiku`, Ollama `hermes-4-14b`), driven
 headlessly against a throwaway database. Both paths work end to end:
@@ -97,14 +97,23 @@ library only (no `mcp` dependency for PyInstaller). Tools: `delegate_to_local(ta
 - The result is also stored as a `host_report` turn for the caller, which keeps it out of
   `_unseen_results`.
 
+## Ollama context (`num_ctx`)
+
+Setting `ollama_num_ctx` ("Ollama context (tokens)" in Settings), 0 = Automatic.
+`OllamaClient.context_option` decides per model, once per URL and model: a number the person set
+wins; else a model whose Modelfile sets `num_ctx` keeps it (both installed models,
+`hermes-4-14b` and `arete-27b`, do); else the model's trained `context_length`, capped at
+`AUTO_CONTEXT_CAP` (16,384). The same value is sent when a model is loaded (`start_model`),
+because a different `num_ctx` makes Ollama reload the model.
+
 ## Known gaps
 
 - Grok has `grok mcp add`, but it writes to `~/.grok/config.toml` and has no per-run flag. Grok
   still uses fences.
 - No setting in the UI for the MCP tools; only the environment variable.
 - A tool call longer than a few minutes (slow approvals) has not been tried against real Claude.
-- Ollama calls do not set `num_ctx`. The default context is a few thousand tokens, and Ollama drops
-  the start of a longer chat silently. This matters most for long local conversations.
+- Local chats are still not trimmed. With `num_ctx` set (below), a chat longer than the context
+  still loses its start silently; it just takes longer to get there.
 - Reopening a session does not put its agents back into the input boxes.
 - "Create prompt with Grok" and command review still use `grok-build.json` (`_grok_config_spec`).
 - `ui/main_window.py` is still about 1,900 lines.

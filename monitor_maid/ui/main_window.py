@@ -712,7 +712,8 @@ class MainWindow(QMainWindow):
     def _begin_model_switch(self, target: str, previous: str | None) -> None:
         self._switch_gen += 1
         generation = self._switch_gen
-        url = Settings.load(self.db).ollama_url
+        settings = Settings.load(self.db)
+        url, num_ctx = settings.ollama_url, settings.ollama_num_ctx
         self.status_label.setText(f"Stopping other models and starting {target}…")
 
         def work() -> None:
@@ -720,7 +721,7 @@ class MainWindow(QMainWindow):
                 with self._switch_lock:
                     if generation != self._switch_gen:
                         return
-                    apply_model_switch(OllamaClient(url), target, previous)
+                    apply_model_switch(OllamaClient(url, num_ctx), target, previous)
                 message = f"{target} is loaded."
             except Exception as exc:  # noqa: BLE001 — the status line is the report
                 message = str(exc) or "The model could not be changed."

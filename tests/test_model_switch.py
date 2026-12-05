@@ -63,13 +63,55 @@ def test_stop_and_start_are_generate_requests():
             seen.append(json.loads(request.content))
         return httpx.Response(200, json={})
 
-    client = OllamaClient("http://ollama.test")
+    client = OllamaClient("http://ollama.test", num_ctx=8192)
     transport = httpx.MockTransport(handler)
     client._client = lambda timeout: httpx.Client(transport=transport)  # type: ignore[method-assign]
     client.stop_model("old:latest")
     client.start_model("new:latest")
     assert seen[0] == {"model": "old:latest", "keep_alive": 0, "stream": False}
-    assert seen[1] == {"model": "new:latest", "stream": False}
+    # A model is loaded with the context chat will ask for, so chat does not reload it.
+    assert seen[1] == {"model": "new:latest", "stream": False, "options": {"num_ctx": 8192}}
+
+
+def _show_client(show: dict, num_ctx: int = 0, url: str = "http://show.test"):
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json=show)
+        body = json.loads(request.content)
+        return httpx.Response(200, json={"message": {"content": json.dumps(body.get("options"))}})
+
+    client = OllamaClient(url, num_ctx=num_ctx)
+    transport = httpx.MockTransport(handler)
+    client._client = lambda timeout: httpx.Client(transport=transport)  # type: ignore[method-assign]
+    return client, requests
+
+
+def test_automatic_context():
+    from monitor_maid.ollama_client import AUTO_CONTEXT_CAP
+
+    # The Modelfile sets num_ctx: leave it to the model.
+    client, _ = _show_client(
+        {"parameters": "num_ctx                        40960\ntemperature 0.6",
+         "model_info": {"qwen3.context_length": 40960}},
+        url="http://a.test",
+    )
+    assert client.chat("hermes", [], 10).text == "null"
+    # Trained for more than the cap: use the cap.
+    client, _ = _show_client({"model_info": {"llama.context_length": 131072}}, url="http://b.test")
+    assert client.chat("llama3.2", [], 10).text == json.dumps({"num_ctx": AUTO_CONTEXT_CAP})
+    # Trained for less: use what it was trained for. Looked up once per model.
+    client, requests = _show_client({"model_info": {"x.context_length": 8192}}, url="http://c.test")
+    client.chat("small", [], 10)
+    client.chat("small:latest", [], 10)
+    assert requests.count("/api/show") == 1
+    assert client.chat("small", [], 10).text == json.dumps({"num_ctx": 8192})
+    # A number the person set wins, and nothing is looked up.
+    client, requests = _show_client({}, num_ctx=32768, url="http://d.test")
+    assert client.chat("any", [], 10).text == json.dumps({"num_ctx": 32768})
+    assert "/api/show" not in requests
 
 
 class _FakeOllama:

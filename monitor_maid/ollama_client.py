@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+import threading
+
 import httpx
 
 from monitor_maid.models import LLMReply
+
+# Automatic context is capped here. A larger context costs memory on every
+# request, and many models are trained far beyond what a laptop can hold.
+AUTO_CONTEXT_CAP = 16_384
+
+# (base url, model) -> num_ctx to send, or 0 to send none. Looked up once.
+_context_cache: dict[tuple[str, str], int] = {}
+_cache_lock = threading.Lock()
 
 
 class OllamaError(Exception):
@@ -14,8 +24,10 @@ class OllamaError(Exception):
 
 
 class OllamaClient:
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, num_ctx: int = 0):
+        """num_ctx 0 means automatic: see context_option."""
         self.base_url = base_url.rstrip("/")
+        self.num_ctx = max(0, int(num_ctx or 0))
 
     def _client(self, timeout: float) -> httpx.Client:
         return httpx.Client(
@@ -96,6 +108,48 @@ class OllamaClient:
             names.append(name)
         return names
 
+    def context_option(self, model: str) -> int:
+        """The num_ctx to send for model, or 0 to send none.
+
+        A value the person set wins. Otherwise a model whose Modelfile sets
+        num_ctx keeps it, and any other model gets its trained context up to
+        AUTO_CONTEXT_CAP. The same model always gets the same number, because
+        a different num_ctx makes Ollama load the model again.
+        """
+        if self.num_ctx:
+            return self.num_ctx
+        key = (self.base_url, canonical_model(model))
+        with _cache_lock:
+            if key in _context_cache:
+                return _context_cache[key]
+        try:
+            value = self._auto_context(model)
+        except (httpx.HTTPError, ValueError):
+            # Unknown models and an unreachable server are reported by chat.
+            # Do not cache, so the next request looks again.
+            return 0
+        with _cache_lock:
+            _context_cache[key] = value
+        return value
+
+    def _auto_context(self, model: str) -> int:
+        with self._client(15) as client:
+            response = client.post(f"{self.base_url}/api/show", json={"model": model})
+            response.raise_for_status()
+            payload = response.json()
+        if not isinstance(payload, dict):
+            return 0
+        if _modelfile_num_ctx(payload.get("parameters")):
+            return 0
+        trained = _trained_context(payload.get("model_info"))
+        if trained is None:
+            return AUTO_CONTEXT_CAP
+        return min(trained, AUTO_CONTEXT_CAP)
+
+    def _options(self, model: str) -> dict:
+        num_ctx = self.context_option(model)
+        return {"options": {"num_ctx": num_ctx}} if num_ctx else {}
+
     def stop_model(self, model: str) -> None:
         """Unload a model. This is `ollama stop`."""
         self._generate({"model": model, "keep_alive": 0, "stream": False}, timeout=30)
@@ -106,7 +160,8 @@ class OllamaClient:
         A large model can take a few minutes to leave disk. The read timeout
         is long on purpose; connecting to a stopped server still fails fast.
         """
-        self._generate({"model": model, "stream": False}, timeout=600)
+        # Load with the context chat will use, or the first chat loads it again.
+        self._generate({"model": model, "stream": False, **self._options(model)}, timeout=600)
 
     def _generate(self, body: dict, timeout: float) -> None:
         try:
@@ -128,7 +183,7 @@ class OllamaClient:
             raise OllamaError(detail, kind)
 
     def chat(self, model: str, messages: list[dict[str, str]], timeout: float) -> LLMReply:
-        body = {"model": model, "messages": messages, "stream": False}
+        body = {"model": model, "messages": messages, "stream": False, **self._options(model)}
         try:
             with self._client(timeout) as client:
                 response = client.post(f"{self.base_url}/api/chat", json=body)
@@ -205,6 +260,30 @@ def apply_model_switch(client: OllamaClient, target: str, previous: str | None =
         client.stop_model(name)
     if model_needs_start(running, target):
         client.start_model(target)
+
+
+def _modelfile_num_ctx(parameters: object) -> int | None:
+    """num_ctx from the `parameters` text of /api/show, if the Modelfile sets one."""
+    if not isinstance(parameters, str):
+        return None
+    for line in parameters.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "num_ctx":
+            try:
+                return int(parts[1])
+            except ValueError:
+                return None
+    return None
+
+
+def _trained_context(model_info: object) -> int | None:
+    """`<family>.context_length` from /api/show."""
+    if not isinstance(model_info, dict):
+        return None
+    for key, value in model_info.items():
+        if str(key).endswith(".context_length") and isinstance(value, int) and value > 0:
+            return value
+    return None
 
 
 def _error_detail(response: httpx.Response) -> str:

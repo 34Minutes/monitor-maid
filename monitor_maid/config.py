@@ -24,6 +24,8 @@ class Settings:
     ollama_url: str = DEFAULT_OLLAMA_URL
     ollama_model: str = DEFAULT_OLLAMA_MODEL
     ollama_timeout: int = 180
+    # Tokens of context for Ollama requests. 0 is automatic.
+    ollama_num_ctx: int = 0
     xai_api_key: str = ""
     xai_model: str = DEFAULT_XAI_MODEL
     xai_base_url: str = DEFAULT_XAI_BASE
@@ -57,6 +59,7 @@ class Settings:
             ollama_url=db.get_setting("ollama_url", DEFAULT_OLLAMA_URL).strip() or DEFAULT_OLLAMA_URL,
             ollama_model=db.get_setting("ollama_model", DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL,
             ollama_timeout=max(10, integer("ollama_timeout", 180)),
+            ollama_num_ctx=max(0, integer("ollama_num_ctx", 0)),
             xai_api_key=db.get_setting("xai_api_key", ""),
             xai_model=db.get_setting("xai_model", DEFAULT_XAI_MODEL).strip() or DEFAULT_XAI_MODEL,
             xai_base_url=db.get_setting("xai_base_url", DEFAULT_XAI_BASE).strip() or DEFAULT_XAI_BASE,
@@ -88,6 +91,7 @@ class Settings:
             "ollama_url": self.ollama_url.strip(),
             "ollama_model": self.ollama_model.strip(),
             "ollama_timeout": str(self.ollama_timeout),
+            "ollama_num_ctx": str(self.ollama_num_ctx),
             "xai_api_key": self.xai_api_key,
             "xai_model": self.xai_model.strip(),
             "xai_base_url": self.xai_base_url.strip(),
