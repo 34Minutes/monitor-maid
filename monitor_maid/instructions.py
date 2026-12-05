@@ -129,6 +129,11 @@ def _from_object(raw: str, data: dict, *, ambiguous: bool) -> Instruction:
     return Instruction(op=op, raw=raw, pid=pid, ambiguous=ambiguous)
 
 
+def instruction_from_dict(data: dict) -> Instruction:
+    """One instruction from a tool call's arguments, checked like a maid-exec fence."""
+    return _from_object(json.dumps(data), data, ambiguous=False)
+
+
 def parse_instructions(text: str, *, explicit_only: bool = False) -> list[Instruction]:
     """Return explicit instructions. Generic shell fences are included only when no maid-exec block exists.
 
@@ -272,3 +277,22 @@ def strip_fences(text: str) -> str:
     cleaned = _PREFIX.sub("", cleaned)
     cleaned = _ROUTE.sub("", cleaned)
     return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+CUT_NOTE = "(The rest of this reply was dropped. It was written before the command output came back.)"
+
+
+def cut_after_requests(text: str) -> str:
+    """Keep a reply only up to its last closed maid-exec fence.
+
+    A small model often answers in the same reply that asks for a file, so
+    the answer is a guess. Dropping it keeps the guess out of the model's
+    own context, where it would read as work already done.
+    """
+    matches = list(_MAID_FENCE.finditer(text or ""))
+    if not matches:
+        return text
+    end = matches[-1].end()
+    if not text[end:].strip():
+        return text
+    return text[:end].rstrip() + "\n\n" + CUT_NOTE

@@ -236,6 +236,11 @@ class ForwardDialog(QDialog):
         layout = QVBoxLayout(self)
         if request.kind == "results":
             text = f"Send these host results back to @{target}, which asked for the commands?"
+        elif request.kind == "tool":
+            text = (
+                f"@{source} asked Monitor Maid to run this on the computer. "
+                "The command still goes through the approval rules."
+            )
         elif request.kind == "return":
             text = f"Send @{source}'s outcome back to @{target}, which handed it the task?"
         else:

@@ -140,6 +140,8 @@ class RunSpec:
     model: str | None = None
     always_approve: bool = False
     extra_args: list[str] = field(default_factory=list)
+    # Added to the environment of the claude process.
+    env: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -452,7 +454,7 @@ def run_prompt(
         process = subprocess.Popen(
             command,
             cwd=str(directory),
-            env=command_environment(),
+            env={**command_environment(), **spec.env},
             stdin=subprocess.PIPE if prompt_on_stdin else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

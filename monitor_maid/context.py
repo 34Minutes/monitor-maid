@@ -7,6 +7,8 @@ Grok sees the local transcript as quoted text, never as its own assistant turns.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from monitor_maid.models import (
     NO_SUBSTANTIAL,
     HistoryItem,
@@ -17,6 +19,7 @@ from monitor_maid.models import (
 from monitor_maid.instructions import scrub_relay
 from monitor_maid.prompts import (
     GROK_SYSTEM_PROMPT,
+    NOTE_SYSTEM_PROMPT,
     PROMPT_INSTRUCTION,
     SUMMARY_INSTRUCTION,
     local_system_prompt,
@@ -32,24 +35,30 @@ def is_local_context(turn: Turn, agent: str = "local") -> bool:
     return agent == "local" and bool(turn.visible_to_local)
 
 
+# Turns that carry the conversation, from any agent.
+_TALK_ACTORS = {"user", "local_llm", "grok", "claude"}
+_TALK_KINDS = {"message", "relay", "prompt"}
+
+
 def shutdown_plan(turns: list[Turn]) -> str:
     """Return 'skip', 'note', or 'ask'.
 
     skip: nothing was stored; the caller may delete the empty session.
     note: something was stored, but it is too thin to send to the model.
     ask: ask the local model for a summary.
+
+    Every agent's conversation counts, so a session spent with Claude or
+    Grok is summarised too.
     """
     if not turns:
         return "skip"
-    visible = [
+    talk = [
         turn
         for turn in turns
-        if is_local_context(turn)
-        and turn.actor in {"user", "local_llm"}
-        and turn.kind in {"message", "relay"}
+        if turn.actor in _TALK_ACTORS and turn.kind in _TALK_KINDS
     ]
-    text = "".join(turn.content.strip() for turn in visible)
-    if len(text) >= 80 and any(turn.actor == "user" for turn in visible):
+    text = "".join(turn.content.strip() for turn in talk)
+    if len(text) >= 80 and any(turn.actor == "user" for turn in talk):
         return "ask"
     return "note"
 
@@ -80,16 +89,69 @@ def build_local_messages(
     return messages
 
 
+# Characters of session transcript sent for a summary or prompt. Ollama's
+# default context is a few thousand tokens and it drops the start of a longer
+# input without saying so. Keep the newest turns that fit instead.
+NOTE_BUDGET = 12_000
+# Command output is clipped harder than conversation.
+_OUTPUT_CLIP = 600
+
+
+def session_transcript(turns: list[Turn], budget: int = NOTE_BUDGET) -> str:
+    """Every agent's conversation as quoted text, newest turns kept.
+
+    Used for summaries and prompts, which cover the whole session. It is
+    never added to an agent's own chat.
+    """
+    chosen: list[Turn] = []
+    for turn in turns:
+        if turn.actor in _TALK_ACTORS and turn.kind in _TALK_KINDS:
+            chosen.append(turn)
+        elif turn.kind == "command_result":
+            chosen.append(replace(turn, content=_clip(turn.content, _OUTPUT_CLIP)))
+    kept, omitted = take_tail(chosen, budget)
+    blocks = [f"[{_speaker(turn)}]\n{turn.content.strip()}" for turn in kept]
+    body = "\n\n".join(blocks) if blocks else "(nothing yet)"
+    if omitted:
+        return "(Earlier turns omitted for length.)\n\n" + body
+    return body
+
+
+def _speaker(turn: Turn) -> str:
+    handle = f"@{turn.agent}" if turn.agent else ""
+    if turn.actor == "user":
+        if turn.kind == "relay":
+            source = turn.metadata.get("from") or "another agent"
+            return f"@{source} to {handle or 'an agent'}"
+        return f"User to {handle}" if handle else "User"
+    if turn.actor == "system":
+        return f"Host, for {handle}" if handle else "Host"
+    names = {"local_llm": "local model", "grok": "Grok", "claude": "Claude"}
+    return handle or names.get(turn.actor, turn.actor)
+
+
+def _note_messages(turns: list[Turn], instruction: str, cwd: str | None) -> list[dict[str, str]]:
+    return [
+        {"role": "system", "content": NOTE_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                "Session transcript. Several models may have taken part; each turn "
+                "is labelled with who wrote it.\n\n"
+                + session_transcript(turns)
+                + "\n\n---\n\n"
+                + instruction
+            ),
+        },
+    ]
+
+
 def summary_messages(turns: list[Turn], *, cwd: str | None = None) -> list[dict[str, str]]:
-    messages = build_local_messages(turns, cwd=cwd)
-    messages.append({"role": "user", "content": SUMMARY_INSTRUCTION})
-    return messages
+    return _note_messages(turns, SUMMARY_INSTRUCTION, cwd)
 
 
 def prompt_messages(turns: list[Turn], *, cwd: str | None = None) -> list[dict[str, str]]:
-    messages = build_local_messages(turns, cwd=cwd)
-    messages.append({"role": "user", "content": PROMPT_INSTRUCTION})
-    return messages
+    return _note_messages(turns, PROMPT_INSTRUCTION, cwd)
 
 
 def grok_prompt_messages(turns: list[Turn], *, budget: int) -> list[dict[str, str]]:
@@ -127,17 +189,7 @@ def take_tail(turns: list[Turn], budget: int) -> tuple[list[Turn], bool]:
             omitted = True
             break
         if not chosen and piece > budget:
-            clipped = Turn(
-                id=turn.id,
-                session_id=turn.session_id,
-                seq=turn.seq,
-                actor=turn.actor,
-                kind=turn.kind,
-                content=_clip(turn.content, budget - 48),
-                created_at=turn.created_at,
-                visible_to_local=turn.visible_to_local,
-                metadata=turn.metadata,
-            )
+            clipped = replace(turn, content=_clip(turn.content, budget - 48))
             return [clipped], True
         chosen.append(turn)
         size += piece

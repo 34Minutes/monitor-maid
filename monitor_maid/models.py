@@ -278,7 +278,7 @@ class ForwardRequest:
     warnings: list[str]
     source: str = ""
     target: str = "local"
-    kind: str = "route"  # route, results, or return
+    kind: str = "route"  # route, results, return, or tool
 
 
 @dataclass

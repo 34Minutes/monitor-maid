@@ -1,0 +1,127 @@
+# Handover: Monitor Maid
+
+Notes for picking this work up in a new session. Updated 2026-12-05.
+
+## The goal
+
+One desktop app that connects several LLMs (local Ollama models, Claude Code, Grok Build), keeps
+every turn in a local SQLite database, and lets them work together. The chat is on the left; history,
+commands and the input boxes are on the right. One box per model.
+
+The main reason it exists is cost. The user cannot afford the larger plans, so the online models
+should hand work that a local model can do (reading and summarising files, searching, running
+commands and reporting output) to the free local model, and only spend paid tokens on judgement.
+
+Models that cannot run commands themselves ask the app to, with a `maid-exec` fence. The app applies
+its safety policy (denylist, approval modes), runs the command, and sends the result back to the
+model that asked. A model can hand a task to another model with a `maid-to:<handle>` fence.
+
+The user prefers to stay in Python with PyQt6.
+
+## Where things stand
+
+Branch `agent-refactor`, not pushed, not merged to `main`.
+
+- `96bd726`: checkpoint of the earlier Claude Code work (per-box model registry, `claude_build.py`).
+- `2e85679`: the agent refactor described below.
+- Uncommitted on 2026-12-05: real-model fixes, whole-session summaries, and the MCP server.
+
+112 tests pass.
+
+**Tested against real models on 2026-12-05** (Claude `haiku`, Ollama `hermes-4-14b`), driven
+headlessly against a throwaway database. Both paths work end to end:
+
+- Fences: Claude → `maid-to:local` → `read_file` → results → outcome back to Claude. 3 hops.
+- MCP: Claude calls `delegate_to_local` within its own run. 2 hops, one Claude run.
+
+That testing found and fixed:
+
+- The outcome sent back to the delegating model carried up to 6,000 characters of each command's
+  output, so Claude paid for the file anyway. Returns now use `_command_report(..., brief=True)`
+  (300 characters per output).
+- The local model answered (guessed) in the same reply that asked to read the file, and the guess
+  stayed in its context as if the work were done. `instructions.cut_after_requests` now drops
+  anything a local model writes after its last `maid-exec` fence.
+
+## How the refactor works
+
+- **Agents** (`monitor_maid/agents.py`, `agents` table). Each model in a wrapper session is an
+  agent with a handle: `local`, `claude`, `grok`, then `local2`, `claude2` … The handle stays when
+  the model behind it changes. Ollama agents are stateless: their chat is rebuilt from their own
+  turns. Grok and Claude keep their history in their CLI session (`external_id`), so only the new
+  message is sent.
+- **Turns** have an `agent` column, the conversation they belong to. `visible_to_local` is still
+  written for compatibility but context building uses `agent` (`context.is_local_context`).
+- **Steps** (`models.Step`, orchestrator `_start_steps` … `_after_reply`). A job is a list of
+  steps. Each step delivers to one agent, runs the `maid-exec` requests in the reply, then:
+  1. if commands ran, sends the results back to the same agent (`results` step);
+  2. otherwise follows closed `maid-to:` fences (`route` steps);
+  3. otherwise returns the outcome to the sender (`return` step) using `reply_chain`, a stack of
+     handles waiting for an outcome.
+- **Hand-off budget** (`policy.plan_route`, `route_final`). Every route, results and return step
+  is a hop and is gated by the session's route mode and limit. The count resets with each message
+  the person sends. Fully automatic stops at `ROUTE_HARD_CAP = 25`.
+- Grok and Claude get `prompts.routing_preamble` on their first message (lists the other agents
+  and the fence syntax). Their generic ```` ```bash ```` fences are ignored
+  (`parse_instructions(..., explicit_only=True)`); only `maid-exec` counts.
+- Session columns `grok_relay_*` were renamed to `route_mode`, `route_limit`, `route_used`.
+  Settings keys moved to `default_route_mode` and `default_route_limit`, falling back to the old keys.
+
+## Summaries
+
+`context.summary_messages` and `prompt_messages` now quote the whole session, every agent, labelled
+by who wrote it (`session_transcript`), keeping the newest turns within `NOTE_BUDGET` (12,000
+characters). Command output is clipped to 600 characters. `shutdown_plan` counts every agent's
+turns, so a mostly-Claude session is summarised. The local model reads Claude's and Grok's text
+only in that one-off call; summary turns are never part of its chat.
+
+## MCP server (built 2026-12-05)
+
+`monitor_maid/mcp_server.py`: the streamable HTTP transport of MCP with JSON responses, standard
+library only (no `mcp` dependency for PyInstaller). Tools: `delegate_to_local(task, agent)`,
+`run_on_host(op, ...)`, `list_agents()`. Fences stay for Grok and for models without tools.
+
+- Started on the first Claude run (`Orchestrator._ensure_mcp`), on `127.0.0.1`, random port. Each
+  Claude run gets its own bearer token naming its session and handle; it is revoked when the run
+  ends. Set `MONITOR_MAID_NO_MCP=1` to turn it off.
+- Claude runs get `--mcp-config <inline JSON>`, `--allowedTools mcp__maid__…` (comma-separated)
+  and `MCP_TOOL_TIMEOUT` of 30 minutes. Checked against Claude Code 2.1.332; the docs site was
+  unreachable, so this was confirmed by running it.
+- Re-entrancy: `_run` keeps one callback slot per ticket. A tool call arrives on an HTTP thread,
+  is passed to the GUI thread by a signal, and waits on a `_ToolSlot`. Tool calls run one at a
+  time (`_tool_queue`). A call runs as a sub-chain of the current job (`_Nested`): the outer chain
+  is set aside and restored by `_end_nested`. If the Claude run finishes first, its result is
+  deferred until the tool call ends.
+- Each call is a hop under the same budget (`_gate` takes an optional `run`). `run_on_host` is a
+  `tool` hop, then the normal approval path. During a tool call, routes may only go to local models.
+- The result is also stored as a `host_report` turn for the caller, which keeps it out of
+  `_unseen_results`.
+
+## Known gaps
+
+- Grok has `grok mcp add`, but it writes to `~/.grok/config.toml` and has no per-run flag. Grok
+  still uses fences.
+- No setting in the UI for the MCP tools; only the environment variable.
+- A tool call longer than a few minutes (slow approvals) has not been tried against real Claude.
+- Ollama calls do not set `num_ctx`. The default context is a few thousand tokens, and Ollama drops
+  the start of a longer chat silently. This matters most for long local conversations.
+- Reopening a session does not put its agents back into the input boxes.
+- "Create prompt with Grok" and command review still use `grok-build.json` (`_grok_config_spec`).
+- `ui/main_window.py` is still about 1,900 lines.
+
+## Working on this project
+
+- Run tests with `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q`. macOS has no
+  `timeout`, so to catch a hang wrap the command:
+  `perl -e 'alarm 240; exec @ARGV' .venv/bin/python -m pytest -q`.
+- A modal dialog (hand-off or approval) blocks a test forever. Window tests replace
+  `window.hooks.open_forward` with a function that fails (see `tests/test_interact.py::_open`).
+- The route to the receiver is itself a hop. A delegate round trip with command results uses
+  three: task, results, return.
+- Do not open the app against the real database to test a migration. Copy it first with
+  `sqlite3` backup (the app may be running; it uses WAL) and point `MONITOR_MAID_DATA_DIR` at the
+  copy. The real data is in `~/Library/Application Support/MonitorMaid/`.
+- Model replies are faked by patching `monitor_maid.orchestrator.run_prompt` (Grok),
+  `monitor_maid.orchestrator.run_claude_prompt` (Claude) and `OllamaClient.chat`.
+- For a real-model check without the window: build an `Orchestrator` on a `Database` in a temp
+  folder under a `QCoreApplication`, with stand-in hooks that approve only read-only commands.

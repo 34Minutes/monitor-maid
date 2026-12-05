@@ -82,3 +82,14 @@ second
     assert blocks[1].partial is True
     assert scrub_relay("Grok: do the thing") == "do the thing"
     assert scrub_relay("As Grok, do the thing") == "do the thing"
+
+
+def test_cut_after_requests_drops_a_guessed_answer():
+    from monitor_maid.instructions import CUT_NOTE, cut_after_requests
+
+    fence = '```maid-exec\n{"op":"read_file","path":"a.md"}\n```'
+    assert cut_after_requests("Reading it.\n" + fence) == "Reading it.\n" + fence
+    assert cut_after_requests(fence + "\n\n- guessed bullet") == fence + "\n\n" + CUT_NOTE
+    assert cut_after_requests("No request here.") == "No request here."
+    # An unclosed fence is not a request, so nothing is cut.
+    assert cut_after_requests("```maid-exec\n{}\nguess") == "```maid-exec\n{}\nguess"

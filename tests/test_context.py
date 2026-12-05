@@ -55,8 +55,6 @@ def test_local_messages_drop_grok_even_if_marked_visible():
     assert "What is 2+2?" in blob
     assert "[host]\nexit 0" in blob
     assert messages[0]["role"] == "system"
-    summary = summary_messages(turns)
-    assert "GROK_SECRET_PHRASE" not in "\n".join(message["content"] for message in summary)
 
 
 def test_grok_sees_local_transcript_as_quoted_text():
@@ -160,3 +158,29 @@ def test_seed_draft_is_editable_text_and_hides_grok_attribution():
     assert display_actor("user", "message", True, {"seed": True, "source_kind": "summary"}) == (
         "Carried summary"
     )
+
+
+def test_summary_covers_every_agent():
+    turns = [
+        _turn(id="1", seq=1, actor="user", agent="claude",
+              content="Refactor the orchestrator into agents and steps, please."),
+        _turn(id="2", seq=2, actor="claude", agent="claude", visible_to_local=False,
+              content="CLAUDE_WORK: split jobs into steps."),
+        _turn(id="3", seq=3, actor="user", kind="relay", agent="local",
+              content="Read notes.md", metadata={"from": "claude"}),
+        _turn(id="4", seq=4, actor="system", kind="command_result", agent="local",
+              content="Command approved.\nstdout:\n" + "Y" * 5000),
+        _turn(id="5", seq=5, actor="local_llm", agent="local", content="LOCAL_SUMMARY"),
+        _turn(id="6", seq=6, actor="system", kind="error", content="IGNORED_NOTICE"),
+    ]
+    # Only Claude talked to the person, and that is still worth a summary.
+    assert shutdown_plan(turns[:2]) == "ask"
+    messages = summary_messages(turns)
+    assert [m["role"] for m in messages] == ["system", "user"]
+    body = messages[1]["content"]
+    assert "[User to @claude]" in body and "CLAUDE_WORK" in body
+    assert "[@claude to @local]" in body
+    assert "[Host, for @local]" in body and "Y" * 5000 not in body
+    assert "[@local]\nLOCAL_SUMMARY" in body
+    assert "IGNORED_NOTICE" not in body
+    assert body.rstrip().endswith("No substantial discussion.\nReply with the summary only, without a title.")

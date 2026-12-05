@@ -11,10 +11,11 @@ model is allowed to see never include Grok's review.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
@@ -49,7 +50,9 @@ from monitor_maid.agents import BACKENDS, Agent, default_handle, valid_handle
 from monitor_maid.claude_build import RunSpec as ClaudeSpec
 from monitor_maid.claude_build import run_prompt as run_claude_prompt
 from monitor_maid.instructions import (
+    cut_after_requests,
     has_open_route,
+    instruction_from_dict,
     parse_instructions,
     parse_prompts,
     parse_routes,
@@ -68,6 +71,7 @@ from monitor_maid.models import (
     Session,
     Step,
 )
+from monitor_maid.mcp_server import SERVER_NAME, TOOL_NAMES, Caller, McpServer, ToolResult
 from monitor_maid.ollama_client import OllamaClient, OllamaError
 from monitor_maid.prompts import (
     delegate_ask,
@@ -89,12 +93,50 @@ from monitor_maid.policy import (
 
 log = logging.getLogger("monitor_maid.orchestrator")
 
+# How long a tool call may take, approvals included. Claude is told the same.
+TOOL_WAIT_S = 30 * 60
+
+
+class _ToolSlot:
+    """Where the GUI thread leaves a tool result for the waiting HTTP thread."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result = ToolResult("No result.", True)
+
+    def resolve(self, result: ToolResult) -> None:
+        self.result = result
+        self.done.set()
+
+
+@dataclass
+class _Nested:
+    """A tool call running inside the current job, while its caller waits."""
+
+    caller: Caller
+    slot: _ToolSlot
+    tool: str
+    target: str
+    outer_chain: list
+    turns_before: frozenset
+    commands_before: frozenset
+    error: str = ""
+
+
+@dataclass
+class _Call:
+    on_ok: Callable
+    on_err: Callable
+    nested: bool = False
+
 
 class _Bridge(QObject):
     finished = pyqtSignal(int, object, object)
     health = pyqtSignal(object, object)
     # ticket, chat text so far. Emitted from the grok reader thread.
     grok_chunk = pyqtSignal(int, str)
+    # caller, tool name, arguments, slot. Emitted from an MCP HTTP thread.
+    tool_call = pyqtSignal(object, str, object, object)
 
 
 class Orchestrator(QObject):
@@ -132,13 +174,22 @@ class Orchestrator(QObject):
         self._bridge.finished.connect(self._on_worker)
         self._bridge.health.connect(self._on_health)
         self._bridge.grok_chunk.connect(self._on_grok_chunk)
+        self._bridge.tool_call.connect(self._on_tool_call)
         self._stream_ticket = 0
         self._ticket = 0
-        self._worker_live = False
+        # Background calls by ticket. A tool call can run one while a Claude
+        # run is still waiting for it.
+        self._calls: dict[int, _Call] = {}
         self._health_live = False
         self._background = True
-        self._cb_ok: Callable | None = None
-        self._cb_err: Callable | None = None
+        self.mcp: McpServer | None = None
+        self._mcp_failed = False
+        self._nested: _Nested | None = None
+        # Results of outer calls that came back while a tool call was running.
+        self._deferred: list[Callable[[], None]] = []
+        self._tool_queue: list[tuple[Caller, str, dict, _ToolSlot]] = []
+        # (session, handle) of Claude runs that may call tools now.
+        self._live_runs: set[tuple[str, str]] = set()
         self._failed: list[Step] = []
         self._retry_session: str | None = None
         self._chain: list[Step] = []
@@ -602,6 +653,7 @@ class Orchestrator(QObject):
         self._emit_session()
 
     def mark_clean_exit(self) -> None:
+        self.stop_mcp()
         self._background = False
         self.db.set_running(False, self.session_id)
 
@@ -686,6 +738,10 @@ class Orchestrator(QObject):
             self._finish_job()
 
     def _finish_job(self) -> None:
+        if self._nested is not None:
+            # Never leave a caller waiting on a job that is gone.
+            self._nested.slot.resolve(ToolResult("The Monitor Maid job ended.", True))
+            self._nested = None
         job = self._job
         self._job = None
         self._instrs = []
@@ -716,7 +772,7 @@ class Orchestrator(QObject):
 
     def _next_step(self) -> None:
         if not self._chain:
-            self._finish_job()
+            self._end_chain()
             return
         step = self._chain.pop(0)
         if step.kind in {"route", "return", "results"}:
@@ -727,9 +783,18 @@ class Orchestrator(QObject):
     def _stop_chain(self, sid: str, text: str) -> None:
         self._chain = []
         self._notice(sid, text)
-        self._finish_job()
+        if self._nested is not None:
+            self._nested.error = text
+        self._end_chain()
 
-    def _gate(self, step: Step) -> None:
+    def _end_chain(self) -> None:
+        """The chain is empty: end the tool call it belongs to, or the job."""
+        if self._nested is not None:
+            self._end_nested()
+        else:
+            self._finish_job()
+
+    def _gate(self, step: Step, run: Callable[[Step], None] | None = None) -> None:
         """Every model-to-model delivery is a hop. Ask, run, or stop by the route mode."""
         sid = self._job.session_id if self._job else ""
         session = self.db.get_session(sid or "")
@@ -745,7 +810,7 @@ class Orchestrator(QObject):
             )
             return
         if plan == "auto":
-            self._take_hop(sid, step)
+            self._take_hop(sid, step, run)
             return
         warnings = []
         if session.route_mode == "auto_n":
@@ -763,7 +828,7 @@ class Orchestrator(QObject):
                 kind=step.kind,
             ),
             lambda accepted, sid=sid, step=step: (
-                self._take_hop(sid, step)
+                self._take_hop(sid, step, run)
                 if accepted
                 else self._stop_chain(
                     sid,
@@ -773,7 +838,7 @@ class Orchestrator(QObject):
             ),
         )
 
-    def _take_hop(self, sid: str, step: Step) -> None:
+    def _take_hop(self, sid: str, step: Step, run: Callable[[Step], None] | None = None) -> None:
         session = self.db.get_session(sid)
         if session is None:
             self._finish_job()
@@ -782,7 +847,7 @@ class Orchestrator(QObject):
         self.db.update_session(sid, route_used=used)
         self.session_changed.emit()
         step.final = route_final(session.route_mode, used, session.route_limit)
-        self._run_step(step)
+        (run or self._run_step)(step)
 
     def _run_step(self, step: Step) -> None:
         sid = self._job.session_id if self._job else ""
@@ -881,6 +946,7 @@ class Orchestrator(QObject):
         resume = agent.external_id or None
         new_id = None if resume else (agent.pending_id or None)
         model = agent.model.strip() or None
+        token = None
         if agent.backend == "claude":
             spec = ClaudeSpec(
                 cwd=cwd,
@@ -890,6 +956,17 @@ class Orchestrator(QObject):
                 model=model,
                 always_approve=agent.always_approve,
             )
+            server = self._ensure_mcp()
+            if server is not None:
+                token = server.issue(Caller(sid, agent.handle))
+                spec.extra_args = [
+                    "--mcp-config",
+                    server.client_config(token),
+                    "--allowedTools",
+                    ",".join(f"mcp__{SERVER_NAME}__{name}" for name in TOOL_NAMES),
+                ]
+                spec.env = {"MCP_TOOL_TIMEOUT": str(TOOL_WAIT_S * 1000)}
+                self._live_runs.add((sid, agent.handle))
             runner = run_claude_prompt
         else:
             spec = RunSpec(
@@ -913,7 +990,13 @@ class Orchestrator(QObject):
         def work():
             return runner(spec, on_update)
 
+        def run_over() -> None:
+            if token is not None and self.mcp is not None:
+                self.mcp.revoke(token)
+            self._live_runs.discard((sid, agent.handle))
+
         def ok(result) -> None:
+            run_over()
             if result.session_id:
                 self._bind_agent(sid, agent, result.session_id)
             shown = result.display or result.text
@@ -933,6 +1016,7 @@ class Orchestrator(QObject):
             self._on_reply(sid, agent, step, result.text or shown, shown)
 
         def err(exc: Exception) -> None:
+            run_over()
             session_id = getattr(exc, "session_id", None)
             if session_id:
                 self._bind_agent(sid, agent, str(session_id))
@@ -953,7 +1037,8 @@ class Orchestrator(QObject):
                 for other in self.db.list_agents(sid)
                 if other.handle != agent.handle
             ]
-            parts.append(routing_preamble(agent.handle, others))
+            tools = agent.backend == "claude" and self._ensure_mcp() is not None
+            parts.append(routing_preamble(agent.handle, others, tools=tools))
         if step.kind == "message":
             unseen = self._unseen_results(sid, agent.handle)
             if unseen:
@@ -996,12 +1081,16 @@ class Orchestrator(QObject):
         self._failed.append(step)
         self._retry_session = sid
         self._notice(sid, message)
+        if self._nested is not None:
+            self._nested.error = message
         # Work that depended on this agent's outcome cannot continue.
         self._chain = [s for s in self._chain if s.kind == "message"]
         self._next_step()
 
     def _on_reply(self, sid: str, agent: Agent, step: Step, text: str, shown: str) -> None:
         self._failed = [s for s in self._failed if s.handle != agent.handle]
+        if agent.stateless:
+            text = shown = cut_after_requests(text)
         turn = self._add_model_reply(sid, shown, agent)
         before = {r.id for r in self.db.list_commands(sid)}
         found = parse_instructions(text, explicit_only=not agent.stateless)
@@ -1052,6 +1141,14 @@ class Orchestrator(QObject):
                 if route.target not in known:
                     self._notice(sid, f"@{agent.handle} addressed @{route.target}, which is not in this session.")
                     continue
+                if self._nested is not None and not self._is_stateless(sid, route.target):
+                    # Grok and Claude may be mid-run, waiting on this very call.
+                    self._notice(
+                        sid,
+                        f"@{agent.handle} addressed @{route.target} during a tool call. "
+                        "Only local models can take work then. It was not sent.",
+                    )
+                    continue
                 follow.append(
                     Step(
                         handle=route.target,
@@ -1075,7 +1172,8 @@ class Orchestrator(QObject):
                     text=_clip_report(strip_fences(text)),
                     kind="return",
                     source=agent.handle,
-                    report=_command_report(done),
+                    # The sender delegated so it would not have to read this output.
+                    report=_command_report(done, brief=True),
                     reply_chain=step.reply_chain[1:],
                 )
             )
@@ -1834,13 +1932,12 @@ class Orchestrator(QObject):
     # --- workers -----------------------------------------------------------
 
     def _run(self, fn: Callable[[], object], on_ok: Callable, on_err: Callable) -> None:
-        if self._worker_live:
+        nested = self._nested is not None
+        if self._calls and not nested:
             raise RuntimeError("A background call is already running.")
         self._ticket += 1
         ticket = self._ticket
-        self._worker_live = True
-        self._cb_ok = on_ok
-        self._cb_err = on_err
+        self._calls[ticket] = _Call(on_ok, on_err, nested)
 
         def work() -> None:
             try:
@@ -1855,19 +1952,21 @@ class Orchestrator(QObject):
         threading.Thread(target=work, name="monitor-maid-job", daemon=True).start()
 
     def _on_worker(self, ticket: int, result: object, error: object) -> None:
-        if ticket != self._ticket:
+        call = self._calls.pop(ticket, None)
+        if call is None:
             return
-        self._worker_live = False
-        on_ok = self._cb_ok
-        on_err = self._cb_err
-        self._cb_ok = None
-        self._cb_err = None
+        if not call.nested and self._nested is not None:
+            # The caller ended before its tool call did. Finish the call first.
+            self._deferred.append(lambda: self._deliver(call, result, error))
+            return
+        self._deliver(call, result, error)
+
+    def _deliver(self, call: _Call, result: object, error: object) -> None:
         try:
             if error is not None:
-                if on_err:
-                    on_err(error)
-            elif on_ok:
-                on_ok(result)
+                call.on_err(error)
+            else:
+                call.on_ok(result)
         except Exception as exc:  # noqa: BLE001 — keep the queue moving
             log.exception("job callback failed")
             sid = self._job.session_id if self._job else self.session_id
@@ -1877,9 +1976,180 @@ class Orchestrator(QObject):
 
     def _invalidate_worker(self) -> None:
         self._ticket += 1
-        self._worker_live = False
-        self._cb_ok = None
-        self._cb_err = None
+        self._calls.clear()
+
+    # --- MCP tools ---------------------------------------------------------
+
+    def _ensure_mcp(self) -> McpServer | None:
+        """Start the tool server on first use. None if it is off or cannot start."""
+        if self.mcp is not None or self._mcp_failed:
+            return self.mcp
+        if os.environ.get("MONITOR_MAID_NO_MCP", "").strip() == "1":
+            self._mcp_failed = True
+            return None
+        try:
+            self.mcp = McpServer(self._mcp_handler)
+        except OSError as exc:
+            log.warning("MCP server did not start: %s", exc)
+            self._mcp_failed = True
+        return self.mcp
+
+    def stop_mcp(self) -> None:
+        if self.mcp is not None:
+            self.mcp.stop()
+            self.mcp = None
+        for _caller, _name, _args, slot in self._tool_queue:
+            slot.resolve(ToolResult("Monitor Maid is closing.", True))
+        self._tool_queue = []
+
+    def _mcp_handler(self, caller: Caller, name: str, args: dict) -> ToolResult:
+        """Runs on an HTTP thread. Waits for the GUI thread to answer."""
+        slot = _ToolSlot()
+        _emit_bridge(self, "tool_call", caller, name, args, slot)
+        if not slot.done.wait(TOOL_WAIT_S):
+            return ToolResult("Monitor Maid did not finish this call in time.", True)
+        return slot.result
+
+    def _on_tool_call(self, caller: Caller, name: str, args: dict, slot: _ToolSlot) -> None:
+        self._tool_queue.append((caller, name, dict(args or {}), slot))
+        self._pump_tools()
+
+    def _pump_tools(self) -> None:
+        """Start queued tool calls one at a time. Claude may send several at once."""
+        while self._nested is None and self._tool_queue:
+            caller, name, args, slot = self._tool_queue.pop(0)
+            try:
+                self._start_tool(caller, name, args, slot)
+            except Exception as exc:  # noqa: BLE001 — answer the caller, keep the job alive
+                log.exception("tool %s failed to start", name)
+                if self._nested is not None and self._nested.slot is slot:
+                    self._nested.error = str(exc)
+                    self._chain = []
+                    self._end_nested()
+                else:
+                    slot.resolve(ToolResult(f"Monitor Maid failed: {exc}", True))
+
+    def _start_tool(self, caller: Caller, name: str, args: dict, slot: _ToolSlot) -> None:
+        sid = caller.session_id
+        job = self._job
+        if (
+            job is None
+            or job.session_id != sid
+            or (sid, caller.handle) not in self._live_runs
+        ):
+            slot.resolve(ToolResult("This run is no longer active in Monitor Maid.", True))
+            return
+        if name == "list_agents":
+            slot.resolve(ToolResult(self._roster(sid, caller.handle)))
+            return
+        if name == "delegate_to_local":
+            task = str(args.get("task") or "").strip()
+            target = str(args.get("agent") or "local").strip().lstrip("@") or "local"
+            if not task:
+                slot.resolve(ToolResult("Give the task to delegate.", True))
+                return
+            if target == caller.handle or not self._is_stateless(sid, target):
+                slot.resolve(
+                    ToolResult(
+                        f"@{target} is not a local model in this session.\n"
+                        + self._roster(sid, caller.handle),
+                        True,
+                    )
+                )
+                return
+            self._begin_nested(caller, slot, name, target)
+            self._gate(Step(handle=target, text=task, kind="route", source=caller.handle))
+            return
+        if name == "run_on_host":
+            instruction = instruction_from_dict(args)
+            self._begin_nested(caller, slot, name, "host")
+            self._gate(
+                Step(handle="host", text=instruction.shell_text(), kind="tool", source=caller.handle),
+                run=lambda _step: self._begin_instructions(
+                    sid, None, [instruction], self._end_chain, agent=caller.handle
+                ),
+            )
+            return
+        slot.resolve(ToolResult(f"Unknown tool {name!r}.", True))
+
+    def _begin_nested(self, caller: Caller, slot: _ToolSlot, tool: str, target: str) -> None:
+        sid = caller.session_id
+        self._nested = _Nested(
+            caller=caller,
+            slot=slot,
+            tool=tool,
+            target=target,
+            outer_chain=self._chain,
+            turns_before=frozenset(t.id for t in self.db.list_turns(sid)),
+            commands_before=frozenset(r.id for r in self.db.list_commands(sid)),
+        )
+        self._chain = []
+
+    def _end_nested(self) -> None:
+        """Answer the waiting caller, then carry on with the outer job."""
+        nested = self._nested
+        assert nested is not None
+        self._nested = None
+        self._chain = nested.outer_chain
+        sid = nested.caller.session_id
+        records = [
+            r for r in self.db.list_commands(sid) if r.id not in nested.commands_before
+        ]
+        if nested.tool == "run_on_host":
+            if records:
+                text = _command_report(records)
+                is_error = records[-1].status != "done"
+            else:
+                text = nested.error or "Nothing was run."
+                is_error = True
+        else:
+            replies = [
+                t
+                for t in self.db.list_turns(sid)
+                if t.id not in nested.turns_before
+                and t.agent == nested.target
+                and t.actor not in {"user", "system"}
+                and t.kind in {"message", "prompt"}
+            ]
+            reply = strip_fences(replies[-1].content) if replies else ""
+            if not reply and nested.error:
+                text, is_error = nested.error, True
+            else:
+                text = (
+                    f"@{nested.target} replied:\n{_clip_report(reply) or '(no text)'}\n\n"
+                    f"Host commands:\n{_command_report(records, brief=True)}"
+                )
+                if nested.error:
+                    text += f"\n\nNote: {nested.error}"
+                is_error = False
+        self.db.add_turn(
+            sid,
+            actor="system",
+            kind="host_report",
+            content=f"Returned to @{nested.caller.handle} from {nested.tool}:\n\n{text}",
+            agent=nested.caller.handle,
+        )
+        self.transcript_changed.emit()
+        nested.slot.resolve(ToolResult(text, is_error))
+        deferred, self._deferred = self._deferred, []
+        for callback in deferred:
+            callback()
+        self._pump_tools()
+
+    def _is_stateless(self, sid: str, handle: str) -> bool:
+        agent = self.db.get_agent(sid, handle)
+        return agent is not None and agent.stateless
+
+    def _roster(self, sid: str, me: str) -> str:
+        lines = []
+        for agent in self.db.list_agents(sid):
+            line = f"- {agent.label()}"
+            if agent.handle == me:
+                line += " (you)"
+            elif agent.stateless:
+                line += " (local, free; use delegate_to_local)"
+            lines.append(line)
+        return "Agents in this session:\n" + "\n".join(lines)
 
     def _on_health(self, models: object, error: object) -> None:
         self._health_live = False
@@ -1904,8 +2174,16 @@ class Orchestrator(QObject):
         self.status_message.emit(text.split("\n", 1)[0][:180])
 
 
-def _command_report(records: list[CommandRecord]) -> str:
-    """What the wrapper ran and what came back. Local prose is not included."""
+# How much of each output a brief report keeps, for the agent that delegated.
+_BRIEF_OUTPUT = 300
+
+
+def _command_report(records: list[CommandRecord], *, brief: bool = False) -> str:
+    """What the wrapper ran and what came back. Local prose is not included.
+
+    A brief report keeps only the start of each output. It goes back to the
+    agent that handed the work off, which pays for every character it reads.
+    """
     if not records:
         return "No host command was run."
     chunks = []
@@ -1921,10 +2199,10 @@ def _command_report(records: list[CommandRecord]) -> str:
             lines.append("exit code: not run")
         if record.decision_reason:
             lines.append(f"note: {record.decision_reason}")
-        if record.stdout:
-            lines.append("stdout:\n" + _clip_report(record.stdout))
-        if record.stderr:
-            lines.append("stderr:\n" + _clip_report(record.stderr))
+        for name, output in (("stdout", record.stdout), ("stderr", record.stderr)):
+            if output:
+                clipped = _clip_brief(output) if brief else _clip_report(output)
+                lines.append(f"{name}:\n" + clipped)
         chunks.append("\n".join(lines))
     return "\n\n".join(chunks)
 
@@ -1934,6 +2212,16 @@ def _clip_report(text: str) -> str:
     if len(cleaned) <= 6000:
         return cleaned
     return cleaned[:6000] + "\n…(truncated)"
+
+
+def _clip_brief(text: str) -> str:
+    cleaned = text.rstrip()
+    if len(cleaned) <= _BRIEF_OUTPUT:
+        return cleaned
+    return (
+        cleaned[:_BRIEF_OUTPUT]
+        + f"\n…({len(cleaned)} characters in all. The agent that ran this read all of it.)"
+    )
 
 
 def _emit_bridge(orchestrator: Orchestrator, name: str, *args) -> None:
